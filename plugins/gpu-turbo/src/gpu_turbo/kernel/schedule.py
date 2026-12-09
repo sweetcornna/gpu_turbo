@@ -1,6 +1,6 @@
 from .accounting import ACTIVE, classify
 from .capacity import drained_mib, retry_ceiling
-from .lifecycle import profile_key, request_mib
+from .lifecycle import elastic_vram, profile_key, request_mib
 
 
 def _fits(job, need, free, total):
@@ -87,12 +87,11 @@ def _shares(jobs, cards, ncores):
 def _lease(job, card, need, profiles, policy, now):
     whole = job["res"]["exclusive"] or need is None
     profile = profile_key(job)
-    elastic = (need is None and not job["res"]["exclusive"] and policy["elastic"]
-               and not profiles.get(profile, {}).get("no_shrink"))
     return dict(job=job["id"], project=job["project"], profile=profile,
                 gpu_index=card["index"], gpu_uuid=card["uuid"], total_mib=card["total_mib"],
                 reserved_mib=card["sched_free_mib"] if whole else need,
-                exclusive=job["res"]["exclusive"], elastic=bool(elastic),
+                exclusive=job["res"]["exclusive"], elastic=elastic_vram(job, profiles, policy),
+                fixed_vram=job["res"].get("fixed_vram", False),
                 observed_mib=0, peak_mib=0, peak_at=now, granted_at=now)
 
 

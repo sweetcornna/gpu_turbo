@@ -1,6 +1,6 @@
 from .accounting import account_gpus, account_host, classify, reconcile_card
 from .lifecycle import (
-    claim_expired, dependency_action, exit_state, oom_outcome, record_peak,
+    claim_expired, dependency_action, elastic_vram, exit_state, oom_outcome, record_peak,
     request_mib, run_actions, update_lease,
 )
 from .probe import cpu_sample, parse_gpus, parse_meminfo, parse_npus, parse_stat

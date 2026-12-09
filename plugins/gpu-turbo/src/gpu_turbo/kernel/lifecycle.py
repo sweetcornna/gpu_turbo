@@ -3,6 +3,9 @@ import re
 from .capacity import retry_ceiling
 
 
+VRAM_HEADROOM_MIB = 512
+
+
 def scaled(mib, percent):
     return (mib * percent + 99) // 100
 
@@ -18,7 +21,14 @@ def request_mib(job, profiles):
     if declared is not None or job["res"]["exclusive"]:
         return declared
     peaks = profiles.get(profile_key(job), {}).get("peaks", [])
-    return scaled(max(peaks), 115) + 512 if peaks else None
+    return scaled(max(peaks), 115) + VRAM_HEADROOM_MIB if any(peaks) else None
+
+
+def elastic_vram(job, profiles, policy):
+    res = job["res"]
+    return (policy["elastic"] and job.get("kind", "batch") == "batch" and not res["exclusive"]
+            and not res.get("fixed_vram") and not job.get("retry_gpu_uuid")
+            and not profiles.get(profile_key(job), {}).get("no_shrink"))
 
 
 def record_peak(profile, leases):
@@ -28,17 +38,28 @@ def record_peak(profile, leases):
 
 def update_lease(lease, observed_mib, started_at, now, policy, profiles):
     new = dict(lease, observed_mib=observed_mib)
-    if profiles.get(lease["profile"], {}).get("no_shrink"):
+    profile = profiles.get(lease["profile"], {})
+    if profile.get("no_shrink"):
         new["elastic"] = False
-    if observed_mib > lease["peak_mib"]:
+    new_peak = observed_mib > lease["peak_mib"]
+    if new_peak:
         new.update(peak_mib=observed_mib, peak_at=now)
-    if observed_mib > lease["reserved_mib"]:
-        new.update(reserved_mib=scaled(observed_mib, 115), elastic=False)
-    elif (new["elastic"] and new["peak_mib"] > 0 and not lease.get("shrunk") and policy["elastic"]
+    if lease.get("fixed_vram"):
+        return new
+    reserved = lease["reserved_mib"]
+    total = lease.get("total_mib")
+    if (observed_mib > reserved or
+            (new["elastic"] and new_peak and lease.get("shrunk") and observed_mib + VRAM_HEADROOM_MIB > reserved)):
+        target = max(scaled(observed_mib, 115), observed_mib + VRAM_HEADROOM_MIB)
+        new["reserved_mib"] = min(total, target) if total is not None else target
+    elif (new["elastic"] and observed_mib > 0 and policy["elastic"]
           and started_at is not None and now - started_at >= policy["settle_min_s"]
           and now - max(started_at, new["peak_at"]) >= policy["settle_window_s"]):
-        target = scaled(new["peak_mib"], 120) + 1024
-        if target < lease["reserved_mib"]:
+        peak = max([new["peak_mib"]] + profile.get("peaks", []))
+        target = peak + VRAM_HEADROOM_MIB
+        if total is not None:
+            target = min(total, target)
+        if target < reserved:
             new.update(reserved_mib=target, shrunk=True)
     return new
 
@@ -74,7 +95,8 @@ def oom_outcome(job, gpu_uuid, cards, profiles, policy):
             marked[key] = dict(profiles.get(key, {}), no_shrink=True)
     if not alone and job["retries_oom"] > 0:
         capacity = retry_ceiling(cards, policy)
-        need = scaled(max(max(l["reserved_mib"], l["peak_mib"]) for l in mine), 130)
+        measured = max(max(l["reserved_mib"], l["peak_mib"]) for l in mine)
+        need = scaled(max(job["res"]["vram_mib"] or 0, measured), 130)
         new = dict(job, state="queued", retry_gpu_uuid=gpu_uuid, retries_oom=job["retries_oom"] - 1,
                    res=dict(job["res"], vram_mib=need if capacity is None else min(need, capacity)), starving=False,
                    skipped_since=None, blocked_reason=None, gpus=[])

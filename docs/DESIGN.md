@@ -169,19 +169,20 @@ SQLite 表：`meta`、`requests`（req_id 去重，保留 24 h）、`jobs`、`ru
 
 | 情形 | 需要 | 预留 | 之后 |
 |---|---|---|---|
-| 声明了 `--vram V` | `free >= V` | V | 不缩 |
-| 未声明，画像存在 | `free >= est`，`est = max(最近峰值) × 1.15 + 512` | est | 不缩 |
-| 未声明，无画像 | `free >= 0.5 × total` | 该卡当时的全部 free | elastic：见下 |
+| `--vram V` | `free >= V` | V | 普通任务默认弹性 |
+| 未声明，有过实测峰值 | `free >= est`，`est = ceil(max(最近峰值) × 1.15) + 512` | est | 普通任务默认弹性 |
+| 未声明，无有效历史 | `free >= 0.5 × total` | 该卡当时的全部 free | 普通任务默认弹性 |
+| `--fixed-vram V` | `free >= V` | V | 本次运行全程保留 V，超额已用仍计入物理占用 |
 | `--exclusive` | clean 卡 | 该卡当时的全部 free，卡关闭 | 不缩 |
 
-- **瘦身**（仅 elastic lease）：run 运行满 `settle_min_s`（180）、峰值大于 0、且峰值连续 `settle_window_s`（300）没有增长 → `reserved := peak × 1.2 + 1024`。峰值一直是 0（还没用上显存，或进程归因不到）不瘦身。`fleet.json` 的 `elastic: false` 可整体关闭。
-- **越界只升不降**（所有 lease）：`observed > reserved` → `reserved := observed × 1.15`，此后不再下降。卡因此 `free < 0` 就关闭，不再往里放任务，并发一次 `gpu.overcommit` 事件给卡上各任务的所有者。不驱逐任何任务。
+- **稳定后释放余量。** 普通批任务运行至少 `settle_min_s`（默认 180 秒），每张卡的实测峰值连续 `settle_window_s`（默认 300 秒）没有增长，且本次采样仍能归属到正的显存用量时，可将高出的预留降到「本次该卡峰值与同一画像最近五次峰值的最大值 + 512 MiB」，上限为物理卡容量。交互式 `reserve/exec`、独占任务、OOM 重试、标记为 `no_shrink` 的画像和设了 `elastic: false` 的主机保留原额度。升级后正在跑的任务沿用各自已记录的峰值和时间。
+- **峰值回升。** 超出预留时，自动记账的任务临时扩到 `max(ceil(实测 × 1.15), 实测 + 512 MiB)`，上限为物理卡容量。已释放过余量的弹性任务再创新高且进入 512 MiB 余量时也会这样扩容。再次稳定后可以继续释放。可排量为负时关闭共卡并发一次 `gpu.overcommit` 通知；已运行的任务继续执行。
 - **一次出事即收回**：某张卡上有 run 以 `oom` 结束 → 该卡上所有瘦过身的 lease 立即恢复为整卡预留（卡关闭，直到它们结束）并取消 elastic，对应画像标记为不再瘦身。
-- 依据：用户现有做法是“只看剩余显存起任务”，即从第 0 秒起纯按观测。这里是先整卡、稳定后带余量让出，比现状保守；剩余风险（瘦身后首次出现的晚期尖峰）由 OOM 重排兜住。
+- 已经开始共卡后，新阶段仍可能出现历史中没有的显存尖峰。已知后期有大峰值、且必须保证其额度的任务可以用 `--fixed-vram`。
 
 ### 6.5 OOM
 
-run 非零退出且日志尾部 64 KB 命中 **CUDA 显存** OOM 特征（如 `CUDA out of memory`、`torch.OutOfMemoryError`、`CUDA_ERROR_OUT_OF_MEMORY`、`CUBLAS_STATUS_ALLOC_FAILED`；主机内存不足不算）→ `oom`。若还有重试次数，且它出事时不是独自占着一张干净卡 → 重新入队：`vram := max(预留, 峰值) × 1.3`（封顶为本机非 ext 卡里 `free + used − external − margin` 的最大值，即一张卡清空后真正给得出的量）、不再 elastic、保留 `enqueued_at`；下一次不进 ext 卡，也不回出事的那张卡（除非它已经是 clean）。独占干净卡仍 OOM → 终态，不重试。
+run 非零退出且日志尾部 64 KB 命中 **CUDA 显存** OOM 特征（如 `CUDA out of memory`、`torch.OutOfMemoryError`、`CUDA_ERROR_OUT_OF_MEMORY`、`CUBLAS_STATUS_ALLOC_FAILED`；主机内存不足不算）→ `oom`。若还有重试次数，且它出事时不是独自占着一张干净卡 → 重新入队：`vram := max(本次申请量, 预留, 峰值) × 1.3`（封顶为本机非 ext 卡里 `free + used − external − margin` 的最大值，即一张卡清空后真正给得出的量）、不再 elastic、保留 `enqueued_at`；下一次不进 ext 卡，也不回出事的那张卡（除非它已经是 clean）。独占干净卡仍 OOM → 终态，不重试。
 
 ### 6.6 空转与回收
 
@@ -326,7 +327,7 @@ gtb 默认让多个任务共卡，但不同进程在同一张卡上是分时运�
 - **谁走 MPS**：主机 `mps: true`，且任务是单卡、非 `--exclusive`、没有 `--no-mps`。多卡任务不走（一个 MPS server 跨多卡、NCCL / CUDA IPC 在 MPS 下的行为尚未验证），`--exclusive` 整卡独占也不需要。CPU 任务不涉及。
 - **起停**：派发时如果这张卡的 control daemon 没在应答，就在 `<mps_dir>/<UUID 前 8 位>/{pipe,log}` 下用 `nvidia-cuda-mps-control -d` 起一个（`CUDA_VISIBLE_DEVICES=<UUID>`，环境同 daemon 的服务环境，不带任务的 nonce）。它的 `PATH` 补上 control 所在目录和 `/usr/sbin`、`/usr/bin`、`/usr/local/cuda/bin`：control daemon 按 `PATH` 找 `nvidia-cuda-mps-server`，Debian 把它装在普通用户 `PATH` 之外的 `/usr/sbin`，找不到时 server 一起就以 1 退出、不留日志，所有客户端报 CUDA error 805。卡上没有未结束的 MPS run 满 `mps_idle_stop_s`（默认 600 s）后发 `quit`；`quit` 会等残留客户端退出。主机关掉 `mps` 后，空闲的 control daemon 在下一轮停掉。control daemon 独立于 daemon 存活：daemon 升级、重启后按 pipe 目录收养已在跑的那个，不重起；`fleet uninstall` 会让它们全部 `quit`。
 - **起不来就不用**：找不到 `nvidia-cuda-mps-control` 或 `nvidia-cuda-mps-server`、启动失败或 5 s 内不应答 → 这次 run 改回普通方式启动（去掉 MPS 变量，`CUDA_VISIBLE_DEVICES` 换回物理编号，`GPU_TURBO_MPS=0`），并发一条 `mps.unavailable` 事件（含原因）。已经写出 `launch.json` 的 run（重新拉起 supervisor 的情形）不改启动方式。
-- **显存上限**：`mps_mem_limit`（默认 false；不开时，超出预留的任务照旧按 lease 越界处理，不会因此 OOM）且任务声明了 `--vram` → `CUDA_MPS_PINNED_DEVICE_MEM_LIMIT=0=<reserved_mib>M`，客户端超出即 CUDA OOM（照常按 §6.5 处理）。上限包含客户端自己的 CUDA context（实测约 200–500 MiB），与 nvidia-smi 按进程记的显存、也就是 gtb 记账的口径一致；所以 `--vram` 要按实测峰值填，不能只算数据。上限在启动时定下，之后 lease 因“越界只升不降”变大也不会放宽。没声明 `--vram` 的任务不设上限（它的预留会瘦身，不能拿来封顶）。
+- **显存上限。** 主机开启 `mps_mem_limit`（默认 false）、且任务填写了 `--vram` 或 `--fixed-vram` 时，GTB 设置 `CUDA_MPS_PINNED_DEVICE_MEM_LIMIT=0=<reserved_mib>M`，客户端超出即 CUDA OOM（按 §6.5 处理）。上限包括客户端自己的 CUDA context（实测约 200–500 MiB），与 nvidia-smi 按进程记的口径一致。MPS 上限在启动时定下，后续调度预留变化只影响共卡记账。
 - **前提**：卡的 compute mode 是 Default（不是 Exclusive Process）；同一张卡上本账号以外的进程、别人的 MPS 不受影响，实测可以共存。
 - **观测**：`gtb status` 在开着 MPS 的卡和走 MPS 的 lease 后面标 `mps`；快照字段见附录 A.1。
 
@@ -494,7 +495,7 @@ hook 的行为（三家同一套逻辑，输入输出格式由 `--host` 适配�
 | S4 | 机器重启 | 运行中任务 lost，lease 清空，队列保留；装了 autostart 时 daemon 自行恢复 |
 | S5 | Mac 离线一晚 | 已入队任务照常启动、回收，依赖链照常推进；回来后事件齐全 |
 | S6 | 预留已授予，等待进程死了、会话结束了 | claim_ttl 到期收回给下一个；认领与到期并发时只有一个生效 |
-| S7 | 任务超出预留显存持续增长 | 预留只升不降；卡超卖则关闭并发事件；不驱逐 |
+| S7 | 任务超出预留显存持续增长 | 临时提高自动预留，峰值稳定后弹性任务可再释放。超卖时关闭共卡并通知 |
 | S7b | 瘦身后邻居进卡，随后首次 eval 尖峰 | 有任务 OOM → 重排；尖峰方的预留和同画像任务被抬高，该卡不再接新任务 |
 | S8 | 整卡任务排在不断到来的小任务后面；另一个低份额项目持续提交短任务 | starvation_after 后成为饥饿任务，排空卡不被任何人回填，最终启动 |
 | S9 | 项目 A 提交 100 元素数组，随后项目 B 提交 1 个；只有一个槽轮流空出 | B 在下一个空槽启动；之后 A、B 轮转 |

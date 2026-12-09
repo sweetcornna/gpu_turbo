@@ -197,16 +197,76 @@ class KernelTests(unittest.TestCase):
         for now in [1, 2, 3]:
             self.assertIn("second", sim.step(now)["queue"])
         self.assertEqual(sim.step(4)["grants"][0]["leases"][0]["gpu_index"], 0)
-        self.assertEqual(sim.leases[0]["reserved_mib"], 5824)
+        self.assertEqual(sim.leases[0]["reserved_mib"], 4512)
         sim.submit(job("next", None, profile="train", enqueued_at=6))
         grant = sim.step(6)["grants"][0]["leases"][0]
         self.assertEqual(sim.profiles["train"]["peaks"], [4000])
-        self.assertEqual((grant["reserved_mib"], grant["elastic"]), (5112, False))
+        self.assertEqual((grant["reserved_mib"], grant["elastic"]), (5112, True))
+
+    def test_declared_elastic_overrun_readmits_a_two_gib_peer(self):
+        sim = Simulator([24564])
+        sim.submit(job("train", 19456), duration=1000, curve=(0, 20924, 17848))
+        first, = sim.step(0)["grants"][0]["leases"]
+        self.assertEqual((first["reserved_mib"], first["elastic"]), (19456, True))
+        sim.submit(job("peer", 2048, enqueued_at=1))
+        for now in (1, 300):
+            self.assertIn("peer", sim.step(now)["queue"])
+            self.assertEqual(sim.leases[0]["reserved_mib"], 24063)
+        self.assertEqual([g["job"] for g in sim.step(301)["grants"]], ["peer"])
+        self.assertEqual(sim.leases[0]["reserved_mib"], 21436)
+        self.assertGreaterEqual(sim.before["gpus"][0]["sched_free_mib"], 2048)
+
+    def test_repeated_settling_and_card_capacity(self):
+        sim = Simulator(policy=dict(settle_min_s=1, settle_window_s=2))
+        sim.submit(job("train", 15000), duration=50, curve=(0, 5000, 5000, 5000, 5500, 5500, 5500, 23000))
+        sim.step(0)
+        sim.step(1)
+        sim.step(3)
+        self.assertEqual(sim.leases[0]["reserved_mib"], 5512)
+        sim.step(4)
+        self.assertEqual(sim.leases[0]["reserved_mib"], 6325)
+        sim.step(6)
+        self.assertEqual(sim.leases[0]["reserved_mib"], 6012)
+        sim.step(7)
+        self.assertEqual(sim.leases[0]["reserved_mib"], sim.totals[0])
+        sim.step(9)
+        self.assertEqual(sim.leases[0]["reserved_mib"], 23512)
+
+    def test_recent_history_and_current_attribution_guard_release(self):
+        sim = Simulator(policy=dict(settle_min_s=1, settle_window_s=1))
+        sim.profiles["training"] = dict(peaks=[10000, 7500])
+        sim.submit(job("train", 21504, profile="training"), duration=100, curve=(0, 6000, 0, 5000))
+        sim.step(0)
+        sim.step(1)
+        sim.step(2)
+        self.assertEqual(sim.leases[0]["reserved_mib"], 21504)
+        sim.step(3)
+        self.assertEqual(sim.leases[0]["reserved_mib"], 10512)
+
+    def test_fixed_and_protected_reservations(self):
+        cases = [({}, {}, {"fixed_vram": True}), ({}, {}, {"kind": "reserve"}),
+                 ({}, {}, {"exclusive": True}), ({"elastic": False}, {}, {}),
+                 ({}, {"no_shrink": True}, {}), ({}, {}, {"retry_gpu_uuid": "GPU-1"})]
+        for policy, profile, options in cases:
+            with self.subTest(options=options, profile=profile, policy=policy):
+                sim = Simulator(policy=dict(policy, settle_min_s=1, settle_window_s=1))
+                sim.profiles["p/train"] = profile
+                sim.submit(job("train", 21504, **options), duration=20, curve=(0, 8000, 8000, 22200))
+                lease, = sim.step(0)["grants"][0]["leases"]
+                self.assertFalse(lease["elastic"])
+                sim.step(1)
+                sim.step(2)
+                self.assertEqual(sim.leases[0]["reserved_mib"], lease["reserved_mib"])
+                sim.step(3)
+                if options.get("fixed_vram"):
+                    self.assertEqual(sim.leases[0]["reserved_mib"], 21504)
+                    self.assertEqual(sim.leases[0]["observed_mib"], 22200)
+                    self.assertEqual(sim.before["gpus"][0]["sched_free_mib"], 24576 - 192 - 512 - 22200)
 
     def test_a9_peak_oom_and_requeue(self):
         sim = Simulator(policy=dict(settle_min_s=1, settle_window_s=1))
         sim.submit(job("first", None), duration=7, curve=(1000, 1000, 1000, 18000, 1000))
-        sim.submit(job("victim", 6000, enqueued_at=2), duration=4, oom_at=3)
+        sim.submit(job("victim", 6000, enqueued_at=2), duration=4, curve=(100, 5900), oom_at=3)
         sim.step(0)
         sim.step(1)
         sim.step(2)
@@ -216,7 +276,7 @@ class KernelTests(unittest.TestCase):
         self.assertCountEqual(sim.notify_jobs, ["first", "victim"])
         sim.step(4)
         self.assertEqual(sim.notify_jobs, [])
-        self.assertEqual(sim.leases[0]["reserved_mib"], 20700)
+        self.assertEqual(sim.leases[0]["reserved_mib"], 18512)
         result = sim.step(5)
         self.assertIn("victim", result["queue"])
         self.assertEqual((sim.leases[0]["reserved_mib"], sim.leases[0]["elastic"]), (24576, False))

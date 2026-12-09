@@ -99,7 +99,9 @@ gtb fleet doctor     # 逐台检查 ssh、daemon、版本、策略；同版本�
 
 每个项目在仓库根目录放一份 `.gpu-turbo.json`，登记各台机器上的 `cwd` 和 `setup`。agent 第一次在某台机器上配好环境后会自己登记，格式见 skill。`gtb sync` 把仓库同步到各台机器。
 
-同一张卡上的单卡任务默认接入该卡的 CUDA MPS，真正并发而不是分时轮流：各机 daemon 按需给用到的卡起一个本账号的 MPS（主机策略 `mps`，默认开启，不想要的主机在 fleet.json 里设 `"mps": false`）。个别任务用 `--no-mps` 退出。主机设 `"mps_mem_limit": true` 时，声明了 `--vram` 的任务按预留封顶显存。机制、开关和限制见 [DESIGN §8.5](docs/DESIGN.md)。
+普通任务默认弹性共卡。`--vram 21G` 表示启动时每张卡按 21 GiB 排队。任务显存峰值稳定 5 分钟后，GTB 用本次实测和同类任务最近的峰值估算还能让出多少，额外留 512 MiB。需要从启动到结束都保留指定额度时，用 `--fixed-vram 21G`。省略显存参数时，GTB 优先参考同类任务的历史峰值。
+
+同一张卡上的单卡任务默认接入该卡的 CUDA MPS，真正并发而不是分时轮流：各机 daemon 按需给用到的卡起一个本账号的 MPS（主机策略 `mps`，默认开启，不想要的主机在 fleet.json 里设 `"mps": false`）。个别任务用 `--no-mps` 退出。主机设 `"mps_mem_limit": true` 时，手填了显存的任务按启动时授予的额度封顶。机制、开关和限制见 [DESIGN §8.5](docs/DESIGN.md)。
 
 ## 常用命令
 

@@ -72,7 +72,9 @@ def parser():
         q = cmds[k]
         q.add_argument("-H", "--host", metavar="HOST[,HOST]")
         q.add_argument("--gpus", default="1", metavar="N|MIN-MAX")
-        q.add_argument("--vram", metavar="SIZE")
+        vram = q.add_mutually_exclusive_group()
+        vram.add_argument("--vram", metavar="SIZE", help="每张卡的启动显存预估，普通任务默认弹性")
+        vram.add_argument("--fixed-vram", metavar="SIZE", help="每张卡全程按指定额度预留")
         q.add_argument("--exclusive", action="store_true")
         q.add_argument("--light", action="store_true")
         q.add_argument("--no-mps", action="store_true", help="不走主机的 MPS（仅对开启 MPS 的主机有意义）")
@@ -164,15 +166,23 @@ def job_spec(opt, ctx, client, index, group):
         chosen[h] = dict(variant, env=dict(variant.get("env", {}), **env))
     cmd = None if opt.op == "reserve" else command(opt.command)
     check(opt.retries_oom >= 0, "--retries-oom must be nonnegative")
+    check(opt.vram is None or opt.fixed_vram is None, "choose one of --vram and --fixed-vram")
+    vram = opt.fixed_vram if opt.fixed_vram is not None else opt.vram
+    gpus = bounds(opt.gpus)
+    vram_mib = mib(vram) if vram is not None else None
+    if opt.fixed_vram is not None:
+        check(gpus[0] and vram_mib, "--fixed-vram requires GPUs and a positive size")
     job = dict(id=uid("j"), group=group, array_index=index, owner=ctx["owner"],
                name=opt.name or (cmd.split()[0] if cmd else "reserve"), project=opt.project or ctx["project"],
                command=cmd, variants=chosen, kind="batch" if cmd else "reserve",
                after=opt.after.split(",") if opt.after else [], priority=PRIORITY[opt.priority],
                tags=[opt.tag] if isinstance(opt.tag, str) else opt.tag, retries_oom=opt.retries_oom, enqueued_at=time.time(),
-               res=dict(gpus=bounds(opt.gpus), cpus=opt.cpus, mem_mib=mib(opt.mem),
-                        exclusive=opt.exclusive, light=opt.light, vram_mib=mib(opt.vram) if opt.vram else None),
+               res=dict(gpus=gpus, cpus=opt.cpus, mem_mib=mib(opt.mem),
+                        exclusive=opt.exclusive, light=opt.light, vram_mib=vram_mib),
                time_limit_s=duration(opt.time_limit) if opt.time_limit else None,
                idle_timeout_s=duration(opt.idle_timeout) if opt.idle_timeout else None)
+    if opt.fixed_vram is not None:
+        job["res"]["fixed_vram"] = True
     if opt.no_mps:
         # Sent only to opt out, so requests to hosts without MPS stay unchanged.
         job["res"]["mps"] = False

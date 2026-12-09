@@ -162,6 +162,23 @@ class ControllerFixes(ControllerFixture):
         self.assertEqual([h for h, _ in seen], ["a"])
         self.assertTrue(0 < seen[0][1] <= 2)
 
+    def test_vram_modes_cli_array_and_jsonl(self):
+        def allocation(row):
+            res = self.client.info(row["id"])[1]["job"]["res"]
+            return res["vram_mib"], res["fixed_vram"]
+        default, = self.call("submit", "--vram", "6G", "--", "true")["jobs"]
+        self.assertEqual(allocation(default), (6144, False))
+        rows = self.call("submit", "--array", "1-2", "--fixed-vram", "6G", "--", "true")["jobs"]
+        self.assertEqual([allocation(row) for row in rows], [(6144, True)] * 2)
+        path = self.dir / "vram.jsonl"
+        path.write_text('{"command":"true","fixed_vram":"3G"}\n{"command":"true","vram":"3G"}\n')
+        rows = self.call("submit", "-f", str(path))["jobs"]
+        self.assertEqual([allocation(row) for row in rows], [(3072, True), (3072, False)])
+        path.write_text('{"command":"true","fixed_vram":"3G","vram":"6G"}\n')
+        self.assertIn("choose one", self.call("submit", "-f", str(path), code=2)["error"])
+        self.assertIn("positive", self.call("submit", "--fixed-vram", "0", "--", "true", code=2)["error"])
+        self.assertIn("GPUs", self.call("submit", "--gpus", "0", "--fixed-vram", "1G", "--", "true", code=2)["error"])
+
     def test_no_mps_opts_a_job_out(self):
         mps = lambda row: self.client.info(row["id"])[1]["job"]["res"]["mps"]
         default, = self.call("submit", "--", "true")["jobs"]

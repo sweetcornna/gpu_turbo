@@ -177,10 +177,13 @@ def snapshot(db, home, p, raw):
     for job in jobs:
         job.update(usage.get(job["id"], {}))
     leases = store.leases(db)
+    profiles = {r[0]: json.loads(r[1]) for r in db.execute("SELECT * FROM profiles")}
     for lease in leases:
         j = by_id[lease["job"]]
+        # Re-evaluate live leases too: older nodes disabled elasticity after an overrun.
         lease.update(run=j["run"], name=j["name"], session=j["session"], started_at=starts.get(j["id"]),
-                     mps=j["id"] in on_mps)
+                     mps=j["id"] in on_mps, fixed_vram=j["res"].get("fixed_vram", False),
+                     elastic=not lease["exclusive"] and kernel.elastic_vram(j, profiles, p))
     gpus = kernel.account_gpus(raw["cards"], leases, raw["procs"], nonces, p)
     drains = store.meta(db, "drains", {})
     gpus = [kernel.classify(dict(g, drain_job=drains.get(g["uuid"])), p) for g in gpus]
@@ -188,7 +191,7 @@ def snapshot(db, home, p, raw):
     return dict(capacity, host=p["host"], ts=raw["ts"], boot_id=(PROC / "sys/kernel/random/boot_id").read_text().strip(),
                 version=VERSION, daemon_alive=locked(home / "daemon.lock"), policy=p, jobs=jobs, gpus=gpus,
                 no_gpus=raw.get("no_gpus", False),
-                profiles={r[0]: json.loads(r[1]) for r in db.execute("SELECT * FROM profiles")},
+                profiles=profiles,
                 last_grant_at=store.meta(db, "last_grant_at", {}))
 
 

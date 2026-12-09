@@ -2,6 +2,7 @@ from itertools import combinations
 import random
 import unittest
 
+from gpu_turbo.kernel import request_mib
 from .simulator import DRIVER_RESERVED_MIB, Simulator, job
 
 
@@ -127,7 +128,7 @@ class ScenarioTests(unittest.TestCase):
                     self.assertGreaterEqual(free[i], reserved)
                     if spec["res"]["vram_mib"] is not None:
                         self.assertGreaterEqual(reserved, spec["res"]["vram_mib"])
-                    if lease["elastic"] or lease["exclusive"]:
+                    if lease["exclusive"] or request_mib(spec, sim.profiles) is None:
                         self.assertEqual(reserved, free[i])
                     free[i] -= reserved
                     taken[i] += 1

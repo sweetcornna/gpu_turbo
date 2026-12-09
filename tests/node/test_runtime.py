@@ -432,6 +432,26 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(sorted(set(e["id"] for e in events)), [e["id"] for e in events])
         self.assertEqual(self.call("events", cursor=next_page["cursor"])["events"], [])
 
+    def test_upgrade_reconciles_legacy_running_lease(self):
+        self.prepared([self.spec("train")])
+        lease, = store.leases(self.db)
+        lease.pop("fixed_vram")
+        now = time.time()
+        lease.update(elastic=False, reserved_mib=24063, peak_mib=20924, peak_at=now-400)
+        store.save_lease(self.db, lease)
+        self.db.execute("UPDATE runs SET started_at=?", (now-1000,))
+        nonce, = self.db.execute("SELECT nonce FROM runs").fetchone()
+        raw = store.meta(self.db, "raw")
+        raw["cards"][0].update(used_mib=17848, free_mib=6500, apps=[dict(pid=12345, used_mib=17848, util=50)])
+        raw["procs"] = {"12345": dict(nonce=nonce)}
+        p = store.effective(self.db, self.home)
+        snap = probe.snapshot(self.db, self.home, p, raw)
+        c, = snap["gpus"]
+        self.assertTrue(c["leases"][0]["elastic"])
+        reconciled = kernel.reconcile_card(c, {"train": now-1000}, snap["profiles"], p, now, False)["card"]
+        self.assertEqual(reconciled["leases"][0]["reserved_mib"], 21436)
+        self.assertGreaterEqual(reconciled["sched_free_mib"], 2048)
+
     def test_b15_status_predicts_grant(self):
         self.gpus([0, 0])
         self.prepared([self.spec("tenant", reserve=True)])

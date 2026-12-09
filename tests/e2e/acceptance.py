@@ -226,7 +226,7 @@ class Fleet(unittest.TestCase):
             return l if l.get("shrunk") else None
         small = self.eventually(shrunk, "shrunk after measured peak")
         self.assertGreaterEqual(small["peak_mib"], 6144)
-        self.assertEqual(small["reserved_mib"], (small["peak_mib"] * 120 + 99) // 100 + 1024)
+        self.assertEqual(small["reserved_mib"], small["peak_mib"] + 512)
         second = self.submit(h, "shared", "--vram", "8G", cmd="python3 hog.py 8192 9")
         card = self.eventually(lambda: next((c for c in self.snap(h)["gpus"] if
             {j, second} <= {l["job"] for l in c["leases"] if l["observed_mib"] > 6000}), None), "shared GPU")
@@ -234,14 +234,16 @@ class Fleet(unittest.TestCase):
         repeat = self.submit(h, self.project + "-elastic", cmd="python3 hog.py 128 3")
         self.terminal(h, repeat)
         allocation = self.client.read(h, "info", id=repeat)["leases"][0]
-        self.assertEqual(allocation["reserved_mib"], (small["peak_mib"] * 115 + 99) // 100 + 512)
-        self.assertFalse(allocation["elastic"])
+        granted, = self.client.read(h, "events", job=repeat, kind="job.granted")["events"]
+        estimated, = granted["data"]["reserved_mib"]
+        self.assertEqual(estimated, (small["peak_mib"] * 115 + 99) // 100 + 512)
+        self.assertTrue(allocation["elastic"])
         if guards:
             self.cli("cancel", *[j["id"] for j in guards])
         for v in guards:
             self.terminal(h, v["id"], "cancelled")
         print("E3 whole/peak/shrunk/estimated", first["reserved_mib"], small["peak_mib"], small["reserved_mib"],
-              allocation["reserved_mib"], "shared GPU", card["index"], flush=True)
+              estimated, "shared GPU", card["index"], flush=True)
 
     def test_e04_range(self):
         h = HOSTS[1]
