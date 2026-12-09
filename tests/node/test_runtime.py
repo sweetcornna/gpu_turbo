@@ -505,6 +505,57 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(healthy["jobs"][0]["run"], "r2")
             self.assertEqual(store.leases(self.db)[0]["reserved_mib"], 24064)
 
+    def test_gpu_worker_without_run_marker_uses_existing_reservation(self):
+        worker = "echo $$ > worker.pid; while [ ! -f finish ]; do sleep .05; done"
+        engine = "sh -c %s & wait" % shlex.quote(worker)
+        job = self.spec("train", "env -u GPU_TURBO_NONCE sh -c %s & wait" % shlex.quote(engine))
+        job["res"]["vram_mib"] = 23040
+        self.launch_file(self.prepared([job]), "train")
+        self.start("supervise", "train-1")
+        pidfile = self.home / "worker.pid"
+        self.until(lambda: pidfile.exists() and pidfile.read_text().strip())
+        pid = int(pidfile.read_text())
+        self.assertIsNone(probe.nonce_of(pid))
+        self.gpus([21668], apps="GPU-0, %d, 21644" % pid)
+        with acquire(self.home / "daemon.lock"):
+            card, = daemon.tick(self.db, self.home)["gpus"]
+        lease, = card["leases"]
+        self.assertEqual((lease["reserved_mib"], lease["observed_mib"]), (23040, 21644))
+        self.assertEqual((card["class"], card["external_mib"], card["sched_free_mib"]), ("own", 24, 1000))
+        nonce, = self.db.execute("SELECT nonce FROM runs").fetchone()
+        self.assertNotIn(str(pid), probe.processes({nonce}, set(), set()))
+
+    def test_gpu_ancestry_stops_at_ownership_boundaries(self):
+        proc = self.home / "proc"
+        proc.mkdir()
+
+        def process(pid, parent, marker=None, started=None):
+            path = proc / str(pid)
+            path.mkdir()
+            fields = ["0"] * 22
+            fields[0], fields[1], fields[19] = "S", str(parent), str(pid if started is None else started)
+            (path / "stat").write_text("%d (worker) %s" % (pid, " ".join(fields)))
+            (path / "environ").write_bytes(b"" if marker is None else b"GPU_TURBO_NONCE=" + marker.encode() + b"\0")
+
+        process(10, 1, "first")
+        process(11, 10, "ended")
+        process(12, 11)                 # Closest marker belongs to an old run.
+        process(13, 10)
+        process(14, 13)                 # A GTB service is in the parent chain.
+        process(15, 10, started=5)      # The PID now refers to a newer parent.
+        process(16, 1)                  # Unrelated process under the same account.
+        process(17, 10, "second")
+        process(18, 17)                 # Nearest active run wins.
+        process(19, 10, "ended")        # Stale marker on the GPU process itself.
+        process(20, 10)
+        (proc / "20" / "environ").unlink()
+        process(21, 20)                 # Cannot verify the intermediate process.
+        gpu_pids = {12, 14, 15, 16, 18, 19, 21}
+        with patch.object(probe, "PROC", proc):
+            found = probe.processes({"first", "second"}, gpu_pids, excluded={13})
+        owners = {pid: found[str(pid)]["gpu_nonce"] for pid in gpu_pids if "gpu_nonce" in found[str(pid)]}
+        self.assertEqual(owners, {18: "second"})
+
     def test_run_cannot_start_daemon_and_services_exec_clean(self):
         node = shlex.join(NODE)
         cmd = "%s ensure 2> ensure.err; echo %s | %s rpc > reply; while [ ! -f finish ]; do sleep .05; done" % (

@@ -45,7 +45,7 @@ def account_gpus(cards, leases, processes, active_nonces, policy):
         for app in apps:
             pid = app["pid"]
             process = processes.get(str(pid), {})
-            job = active_nonces.get(process.get("nonce"))
+            job = active_nonces.get(process.get("nonce", process.get("gpu_nonce")))
             if job in by_job:
                 owned.setdefault(job, []).append(app)
             else:

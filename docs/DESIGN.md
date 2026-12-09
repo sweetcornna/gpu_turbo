@@ -149,7 +149,7 @@ SQLite 表：`meta`、`requests`（req_id 去重，保留 24 h）、`jobs`、`ru
 
 ### 6.2 归因
 
-compute-app 的 pid：environ 可读且含某个活跃 run 的 `GPU_TURBO_NONCE` → 归到该 run 的 lease；其余一律是**外部占用**（别的账号、同账号非 gtb 进程、旧 run 的残留）。外部占用按进程所属用户名展示，调度器对它只读。
+计算进程带有活跃 run 的 `GPU_TURBO_NONCE` 时，其显存归到该 run 在这张卡上的 lease。vLLM 等程序的 worker 改写进程名后，标记可能从 `/proc/<pid>/environ` 消失。对环境可读但没有标记的计算进程，沿同一 UID 的父进程查找最近的标记，并核对父子关系和进程启动时间。遇到旧标记、GTB 服务进程或无法核实的父子关系时停止。无法归到本卡 lease 的显存计作外部占用。祖先进程的标记只用于设备记账，孤儿进程的识别和发信号仍须核对进程自身的标记。
 
 例外：本机 daemon 起的 MPS server（environ 里的 `CUDA_MPS_PIPE_DIRECTORY` 在 `mps_dir` 之下）是调度器自己的开销（每卡约 30 MiB），不算外部占用，也不从 `memory.used` 里算成未归因显存；这张卡在快照里带 `mps: true`。MPS 客户端（同样带这个 pipe 变量，但进程名不是 `nvidia-cuda-mps-server`）是任务进程，显存照常按 nonce 归因；`pmon` 把 MPS 的计算都记在 server 上、客户端一栏为 `-`，所以客户端的利用率取整卡利用率作为上限：卡闲时能判定空转，卡忙时不判定。
 

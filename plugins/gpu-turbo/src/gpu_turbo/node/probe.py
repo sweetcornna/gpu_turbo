@@ -24,6 +24,34 @@ def nonce_of(pid):
     return None
 
 
+def stat_fields(path):
+    return (path / "stat").read_text(errors="replace").rsplit(")", 1)[1].split()
+
+
+def gpu_ancestor_nonce(path, excluded):
+    # A worker can rewrite its process title and lose the run marker visible in /proc.
+    # Follow live parent links only for device accounting, never for signalling.
+    fields = stat_fields(path)
+    seen = {int(path.name)}
+    while True:
+        parent_pid = int(fields[1])
+        if parent_pid <= 1 or parent_pid in excluded or parent_pid in seen:
+            return None
+        seen.add(parent_pid)
+        parent = PROC / str(parent_pid)
+        if parent.stat().st_uid != os.getuid():
+            return None
+        nonce = nonce_of(parent_pid)
+        parent_fields = stat_fields(parent)
+        # A process may exit or be reparented between these reads.
+        current = stat_fields(path)
+        if current[1] != fields[1] or current[19] != fields[19] or int(parent_fields[19]) > int(fields[19]):
+            return None
+        if nonce is not None:
+            return nonce
+        path, fields = parent, parent_fields
+
+
 def service_pids(home, runs):
     pids = set()
     lock = home / "daemon.lock"
@@ -58,9 +86,13 @@ def processes(nonces, gpu_pids, excluded):
                 continue
             nonce = nonce_of(pid)
             if nonce in nonces:
-                fields = (path / "stat").read_text(errors="replace").rsplit(")", 1)[1].split()
+                fields = stat_fields(path)
                 result.setdefault(path.name, {}).update(nonce=nonce, start=fields[19],
                     ticks=int(fields[11]) + int(fields[12]), rss=int(fields[21]))
+            elif nonce is None and pid in gpu_pids:
+                owner = gpu_ancestor_nonce(path, excluded)
+                if owner in nonces:
+                    result[path.name]["gpu_nonce"] = owner
         except (FileNotFoundError, ProcessLookupError, PermissionError):
             continue
     return result
