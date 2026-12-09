@@ -901,6 +901,13 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual((card["external_mib"], card["external"]), (0, []))
         lease, = card["leases"]
         self.assertEqual((lease["mps"], lease["observed_mib"], lease["util"]), (True, 500, 40))
+        # `status` probes again itself when the daemon's sample is older than 5 s; that probe must know MPS too.
+        self.configure(tick_busy_s=60, tick_idle_s=60)
+        time.sleep(0.6)
+        with store.transaction(self.db, True):
+            store.put(self.db, "raw", dict(store.meta(self.db, "raw", {}), ts=0))
+        card = self.call("status")["gpus"][0]
+        self.assertEqual((card["mps"], card["external_mib"], card["external"]), (True, 0, []))
 
     def test_mps_fields_at_defaults_keep_the_old_policy_hash(self):
         p = policy(self.home, dict(mem_limit_mib=1024, reserve_empty=2))
