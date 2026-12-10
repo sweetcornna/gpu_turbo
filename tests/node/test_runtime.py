@@ -452,6 +452,38 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(reconciled["leases"][0]["reserved_mib"], 21436)
         self.assertGreaterEqual(reconciled["sched_free_mib"], 2048)
 
+    def test_only_a_paired_cpu_sample_can_lend_idle_cores_to_next_grant(self):
+        p = policy(self.home, self.settings)
+        tenant = self.spec("tenant", cpu=True)
+        tenant["res"]["cpus"] = 8
+        self.prepared([tenant])
+        nonce, = self.db.execute("SELECT nonce FROM runs WHERE job_id='tenant'").fetchone()
+        start = time.time() - 100
+        self.db.execute("UPDATE runs SET state='running',started_at=? WHERE job_id='tenant'", (start,))
+        running, = store.jobs(self.db)
+        running.update(state="running")
+        running["res"].pop("fixed_cpus")
+        store.save(self.db, running)
+        waiting = self.spec("waiting", cpu=True)
+        waiting["res"]["cpus"] = 8
+        rpc.submit(self.db, [waiting], p, time.time())
+        procs = {"123": dict(nonce=nonce, start="11", ticks=20, rss=10)}
+        with patch.object(probe, "processes", return_value=procs):
+            first = probe.measure(p, {}, [dict(nonce=nonce)], set())
+            second = probe.measure(p, first, [dict(nonce=nonce)], set())
+        self.assertNotIn("observed_cpus", first["usage"][nonce])
+        self.assertEqual(second["usage"][nonce]["observed_cpus"], 0)
+        for raw, expected_free, state in [(first, 2, "queued"), (second, 10, "starting")]:
+            raw["cpu"] = dict(ncores=12, busy=2, busy_ema=2)
+            s = probe.snapshot(self.db, self.home, p, raw)
+            self.assertEqual(s["cpu"]["free"], expected_free)
+            with patch.object(probe, "measure", return_value=raw), patch.object(daemon, "observe_run", return_value=(start, None, None)):
+                daemon.tick(self.db, self.home)
+            self.assertEqual(self.state("waiting"), state)
+        stored = json.loads(self.db.execute("SELECT data FROM jobs WHERE id='tenant'").fetchone()[0])
+        self.assertNotIn("started_at", stored)
+        self.assertNotIn("observed_cpus", stored)
+
     def test_b15_status_predicts_grant(self):
         self.gpus([0, 0])
         self.prepared([self.spec("tenant", reserve=True)])

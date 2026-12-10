@@ -97,8 +97,11 @@ def status(hosts):
         if "unreachable" in s:
             lines.append(h + " unreachable: " + s["unreachable"])
             continue
-        lines.append("%s%s  CPU %.1f/%d free  RAM %d MiB free" % (
-            h, "" if s["deployed"] else " [not deployed]", s["cpu"]["free"], s["cpu"]["ncores"], s["mem"]["free_mib"]))
+        cpu = s["cpu"]
+        detail = (" (%.1f unused cores kept in reserve)" % cpu["reserved_unused"]
+                  if cpu.get("reserved_unused", 0) else "")
+        lines.append("%s%s  CPU %.1f/%d schedulable%s  RAM %d MiB free" % (
+            h, "" if s["deployed"] else " [not deployed]", cpu["free"], cpu["ncores"], detail, s["mem"]["free_mib"]))
         if "warning" in s:
             lines.append("  " + s["warning"])
         for g in s["gpus"]:
@@ -236,7 +239,7 @@ def text(op, out):
     if op == "info":
         return job_info(out)
     if op == "capacity":
-        lines = ["%s CPU %.1f free, RAM %d MiB free" % (h["host"], h["free_cpus"], h["free_mem_mib"])
+        lines = ["%s CPU %.1f schedulable, RAM %d MiB free" % (h["host"], h["free_cpus"], h["free_mem_mib"])
                  for h in out["cpu"]]
         lines.extend("%s %s" % (j["id"], j["blocked_reason"]) for j in out["queued"])
         if unprofiled(out):

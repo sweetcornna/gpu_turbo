@@ -21,18 +21,20 @@ def normalize(spec, p, now):
     jid = identifier(spec["id"])
     kind = spec.get("kind", "batch")
     check(kind in ("reserve", "batch"), "invalid kind")
-    res = dict(gpus=[1, 1], vram_mib=None, fixed_vram=False, exclusive=False, light=False, cpus=None, mem_mib=0, mps=True)
+    res = dict(gpus=[1, 1], vram_mib=None, fixed_vram=False, exclusive=False, light=False,
+               cpus=None, fixed_cpus=False, mem_mib=0, mps=True)
     res.update(spec["res"])
     gpus = res["gpus"]
     check(isinstance(gpus, list) and len(gpus) == 2 and all(type(n) is int for n in gpus)
           and 0 <= gpus[0] <= gpus[1] and (gpus[0] or not gpus[1]), "invalid GPU range")
-    if gpus == [0, 0] and res["cpus"] is None:
-        res["cpus"] = 1
     for k in ("cpus", "vram_mib", "mem_mib"):
         v = res[k]
         check(v is None and k != "mem_mib" or type(v) is int and v >= 0, "invalid " + k)
-    for k in ("light", "exclusive", "mps", "fixed_vram"):
+    for k in ("light", "exclusive", "mps", "fixed_vram", "fixed_cpus"):
         check(type(res[k]) is bool, "invalid " + k)
+    check(not res["fixed_cpus"] or res["cpus"], "fixed_cpus requires positive cpus")
+    if gpus == [0, 0] and res["cpus"] is None:
+        res["cpus"] = 1
     check(not res["fixed_vram"] or (gpus[0] and res["vram_mib"]), "fixed_vram requires GPUs and positive vram_mib")
     variants = spec["variants"]
     check(isinstance(variants, dict) and p["host"] in variants, "no variant for " + p["host"])

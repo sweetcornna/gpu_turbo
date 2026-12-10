@@ -3,6 +3,7 @@ from .lifecycle import restore_whole, update_lease
 
 
 ACTIVE = {"starting", "running", "orphaned", "granted"}
+CPU_WARMUP_S = 30
 
 
 def classify(card, policy):
@@ -86,9 +87,22 @@ def reconcile_card(card, starts, profiles, policy, now, was_overcommitted):
     return dict(card=current, overcommitted=overcommitted, notify_jobs=notify)
 
 
-def account_host(cpu, mem, jobs, policy):
+def account_host(cpu, mem, jobs, policy, sampled_at=None):
     active = [job for job in jobs if job["state"] in ACTIVE]
-    cpu_debt = sum(max(0, j.get("granted_cpus", j["res"]["cpus"]) - j.get("observed_cpus", 0)) for j in active)
+    reserved_unused = elastic_unused = 0
+    for j in active:
+        unused = max(0, j.get("granted_cpus", j["res"]["cpus"]) - j.get("observed_cpus", 0))
+        start = j.get("started_at")
+        if (policy.get("elastic", True) and j["state"] == "running" and j["kind"] == "batch"
+                and not j["res"].get("fixed_cpus") and "observed_cpus" in j and "busy" in cpu
+                and start is not None and sampled_at is not None and sampled_at - start >= CPU_WARMUP_S):
+            elastic_unused += unused
+        else:
+            reserved_unused += unused
+    # React to a burst immediately and let the moving average smooth the return to idle.
+    busy = max(cpu["busy_ema"], cpu.get("busy", cpu["busy_ema"]))
+    cpu_out = dict(cpu, free=cpu["ncores"] - policy["cpu_reserve"] - busy - reserved_unused,
+                   reserved_unused=reserved_unused, elastic_unused=elastic_unused)
     mem_debt = sum(max(0, j["res"]["mem_mib"] - j.get("observed_rss_mib", 0)) for j in active)
     managed_mem = sum(max(j["res"]["mem_mib"], j.get("observed_rss_mib", 0)) for j in active)
     host_free = mem["available_mib"] - policy["mem_reserve_mib"] - mem_debt
@@ -98,5 +112,4 @@ def account_host(cpu, mem, jobs, policy):
     if limit is not None:
         mem_out["limit_mib"] = limit
         mem_out["limit_free_mib"] = limit - managed_mem
-    return dict(cpu=dict(cpu, free=cpu["ncores"] - policy["cpu_reserve"] - cpu["busy_ema"] - cpu_debt),
-                mem=mem_out)
+    return dict(cpu=cpu_out, mem=mem_out)

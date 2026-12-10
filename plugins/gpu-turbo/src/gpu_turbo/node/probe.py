@@ -153,15 +153,18 @@ def measure(p, previous, runs, excluded, mps_root=None):
         cpu = kernel.cpu_sample(previous["stat"], stat, previous["cpu"]["busy_ema"], 0.5)
     else:
         cpu = kernel.cpu_sample(dict(ticks=0, idle=0), stat, 0, 1)
+    elapsed = now - previous.get("clock", now)
     usage = {}
     for pid, proc in procs.items():
         if "nonce" not in proc:
             continue
-        u = usage.setdefault(proc["nonce"], dict(observed_cpus=0, observed_rss_mib=0))
+        u = usage.setdefault(proc["nonce"], dict(observed_rss_mib=0))
         u["observed_rss_mib"] += proc["rss"] * os.sysconf("SC_PAGE_SIZE") / 1048576
         old = previous.get("procs", {}).get(pid, {})
-        if old.get("start") == proc["start"] and old.get("nonce") == proc["nonce"]:
-            u["observed_cpus"] += (proc["ticks"] - old["ticks"]) / os.sysconf("SC_CLK_TCK") / (now - previous["clock"])
+        if (old.get("start") == proc["start"] and old.get("nonce") == proc["nonce"]
+                and elapsed > 0 and proc["ticks"] >= old["ticks"]):
+            seconds = (proc["ticks"] - old["ticks"]) / os.sysconf("SC_CLK_TCK")
+            u["observed_cpus"] = u.get("observed_cpus", 0) + seconds / elapsed
     return dict(ts=time.time(), clock=now, stat=stat, cpu=cpu, mem=mem, cards=cards, procs=procs,
                 usage=usage, failures=failures, no_gpus=no_gpus)
 
@@ -176,6 +179,8 @@ def snapshot(db, home, p, raw):
     by_id = {j["id"]: j for j in jobs}
     for job in jobs:
         job.update(usage.get(job["id"], {}))
+        if starts.get(job["id"]) is not None:
+            job["started_at"] = starts[job["id"]]
     leases = store.leases(db)
     profiles = {r[0]: json.loads(r[1]) for r in db.execute("SELECT * FROM profiles")}
     for lease in leases:
@@ -187,7 +192,7 @@ def snapshot(db, home, p, raw):
     gpus = kernel.account_gpus(raw["cards"], leases, raw["procs"], nonces, p)
     drains = store.meta(db, "drains", {})
     gpus = [kernel.classify(dict(g, drain_job=drains.get(g["uuid"])), p) for g in gpus]
-    capacity = kernel.account_host(raw["cpu"], raw["mem"], jobs, p)
+    capacity = kernel.account_host(raw["cpu"], raw["mem"], jobs, p, raw["ts"])
     return dict(capacity, host=p["host"], ts=raw["ts"], boot_id=(PROC / "sys/kernel/random/boot_id").read_text().strip(),
                 version=VERSION, daemon_alive=locked(home / "daemon.lock"), policy=p, jobs=jobs, gpus=gpus,
                 no_gpus=raw.get("no_gpus", False),

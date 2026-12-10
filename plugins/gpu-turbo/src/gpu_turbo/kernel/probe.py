@@ -438,7 +438,9 @@ def parse_stat(cpu_line, ncores):
 
 def cpu_sample(previous, current, busy_ema, alpha):
     elapsed = current["ticks"] - previous["ticks"]
-    if elapsed:
+    if elapsed > 0:
         busy = current["ncores"] * (1 - (current["idle"] - previous["idle"]) / elapsed)
+        busy = min(current["ncores"], max(0, busy))
         busy_ema += alpha * (busy - busy_ema)
+        return dict(ncores=current["ncores"], busy=busy, busy_ema=busy_ema)
     return dict(ncores=current["ncores"], busy_ema=busy_ema)

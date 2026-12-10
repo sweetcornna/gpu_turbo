@@ -179,6 +179,22 @@ class ControllerFixes(ControllerFixture):
         self.assertIn("positive", self.call("submit", "--fixed-vram", "0", "--", "true", code=2)["error"])
         self.assertIn("GPUs", self.call("submit", "--gpus", "0", "--fixed-vram", "1G", "--", "true", code=2)["error"])
 
+    def test_cpu_modes_cli_array_and_jsonl(self):
+        def allocation(row):
+            res = self.client.info(row["id"])[1]["job"]["res"]
+            return res["cpus"], res["fixed_cpus"]
+        default, = self.call("submit", "--cpus", "4", "--", "true")["jobs"]
+        self.assertEqual(allocation(default), (4, False))
+        rows = self.call("submit", "--gpus", "0", "--array", "1-2", "--fixed-cpus", "4", "--", "true")["jobs"]
+        self.assertEqual([allocation(row) for row in rows], [(4, True)] * 2)
+        path = self.dir / "cpu.jsonl"
+        path.write_text('{"command":"true","fixed_cpus":"3"}\n{"command":"true","cpus":3}\n')
+        rows = self.call("submit", "-f", str(path))["jobs"]
+        self.assertEqual([allocation(row) for row in rows], [(3, True), (3, False)])
+        path.write_text('{"command":"true","fixed_cpus":2,"cpus":1}\n')
+        self.assertIn("choose one", self.call("submit", "-f", str(path), code=2)["error"])
+        self.assertIn("positive", self.call("submit", "--fixed-cpus", "0", "--", "true", code=2)["error"])
+
     def test_no_mps_opts_a_job_out(self):
         mps = lambda row: self.client.info(row["id"])[1]["job"]["res"]["mps"]
         default, = self.call("submit", "--", "true")["jobs"]

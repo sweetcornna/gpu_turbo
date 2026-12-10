@@ -335,7 +335,7 @@ def tick(db, home):
         status["jobs"] = [j for j in jobs.values() if j["state"] in store.LIVE_STATES]
         for c in status["gpus"]:
             c["leases"] = [l for l in c["leases"] if jobs[l["job"]]["state"] != "expired"]
-        status.update(kernel.account_host(raw["cpu"], raw["mem"], status["jobs"], p))
+        status.update(kernel.account_host(raw["cpu"], raw["mem"], status["jobs"], p, raw["ts"]))
         grant(db, home, status, now)
         count_day(db, status, now)
         if now - store.meta(db, "last_cleanup", 0) >= 3600:

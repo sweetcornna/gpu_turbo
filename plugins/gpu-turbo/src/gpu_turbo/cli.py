@@ -78,7 +78,9 @@ def parser():
         q.add_argument("--exclusive", action="store_true")
         q.add_argument("--light", action="store_true")
         q.add_argument("--no-mps", action="store_true", help="不走主机的 MPS（仅对开启 MPS 的主机有意义）")
-        q.add_argument("--cpus", type=int)
+        cpu = q.add_mutually_exclusive_group()
+        cpu.add_argument("--cpus", type=int, metavar="N", help="启动所需核数，普通任务默认弹性")
+        cpu.add_argument("--fixed-cpus", type=int, metavar="N", help="全程按指定核数预留")
         q.add_argument("--mem", default="0", metavar="SIZE")
         q.add_argument("--tag", action="append", default=[])
         q.add_argument("--priority", choices=PRIORITY, default="normal")
@@ -172,17 +174,23 @@ def job_spec(opt, ctx, client, index, group):
     vram_mib = mib(vram) if vram is not None else None
     if opt.fixed_vram is not None:
         check(gpus[0] and vram_mib, "--fixed-vram requires GPUs and a positive size")
+    check(opt.cpus is None or opt.fixed_cpus is None, "choose one of --cpus and --fixed-cpus")
+    cpus = opt.cpus if opt.fixed_cpus is None else opt.fixed_cpus
+    if opt.fixed_cpus is not None:
+        check(cpus > 0, "--fixed-cpus requires a positive number of CPUs")
     job = dict(id=uid("j"), group=group, array_index=index, owner=ctx["owner"],
                name=opt.name or (cmd.split()[0] if cmd else "reserve"), project=opt.project or ctx["project"],
                command=cmd, variants=chosen, kind="batch" if cmd else "reserve",
                after=opt.after.split(",") if opt.after else [], priority=PRIORITY[opt.priority],
                tags=[opt.tag] if isinstance(opt.tag, str) else opt.tag, retries_oom=opt.retries_oom, enqueued_at=time.time(),
-               res=dict(gpus=gpus, cpus=opt.cpus, mem_mib=mib(opt.mem),
+               res=dict(gpus=gpus, cpus=cpus, mem_mib=mib(opt.mem),
                         exclusive=opt.exclusive, light=opt.light, vram_mib=vram_mib),
                time_limit_s=duration(opt.time_limit) if opt.time_limit else None,
                idle_timeout_s=duration(opt.idle_timeout) if opt.idle_timeout else None)
     if opt.fixed_vram is not None:
         job["res"]["fixed_vram"] = True
+    if opt.fixed_cpus is not None:
+        job["res"]["fixed_cpus"] = True
     if opt.no_mps:
         # Sent only to opt out, so requests to hosts without MPS stay unchanged.
         job["res"]["mps"] = False
@@ -213,7 +221,7 @@ def specs(a, ctx, client):
                 check(isinstance(row, dict), "expected JSON object")
                 for key, val in row.items():
                     check(key in options.keys() - {"op", "file", "array", "json"}, "unknown option " + key)
-                    if key in ("cpus", "retries_oom"):
+                    if key in ("cpus", "fixed_cpus", "retries_oom"):
                         check(type(val) in (int, str), "invalid " + key)
                         row[key] = int(val)
                         check(row[key] >= 0, "invalid " + key)

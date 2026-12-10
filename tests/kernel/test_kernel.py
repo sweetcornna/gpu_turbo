@@ -298,7 +298,7 @@ class KernelTests(unittest.TestCase):
     def test_a10_cpu_and_memory(self):
         earlier = job("live", gpus=(0, 0), cpus=4, mem_mib=3000, state="running",
                       observed_cpus=1.5, observed_rss_mib=1000)
-        cpu = cpu_sample(dict(ticks=0, idle=0), dict(ticks=80, idle=40, ncores=8), 0, 0.5)
+        cpu = cpu_sample(dict(ticks=0, idle=0), dict(ticks=80, idle=60, ncores=8), 2, 0.5)
         snap = account_host(cpu, dict(total_mib=16000, available_mib=10000), [earlier],
                             dict(POLICY, cpu_reserve=1, mem_reserve_mib=1000))
         self.assertEqual((snap["cpu"]["free"], snap["mem"]["free_mib"]), (2.5, 7000))
@@ -308,6 +308,49 @@ class KernelTests(unittest.TestCase):
         self.assertEqual(result["grants"], [dict(job="a", cpus=2, mem_mib=4000, leases=[])])
         self.assertIn("CPUs", result["queue"]["b"]["blocked_reason"])
         self.assertIn("RAM", result["queue"]["c"]["blocked_reason"])
+
+    def test_elastic_cpus_admit_waiting_jobs_until_physical_capacity(self):
+        policy = dict(POLICY, cpu_reserve=2)
+        mem = dict(available_mib=160000)
+        residents = [job("regular", cpus=48, state="running", started_at=1, observed_cpus=0.5),
+                     job("other", cpus=52, state="running", started_at=1, observed_cpus=0.5),
+                     job("fixed", fixed_cpus=True, cpus=4, state="running", started_at=1, observed_cpus=1)]
+        residents[0]["res"].pop("fixed_cpus")  # Job from before the upgrade.
+        waiting = [job("prep", gpus=(0, 0), cpus=8, mem_mib=65536),
+                   job("next", gpus=(0, 0), cpus=8, enqueued_at=1)]
+        state = dict(jobs=residents + waiting, profiles={}, last_grant_at={})
+        cpu = dict(ncores=128, busy=110, busy_ema=65)
+        snap = account_host(cpu, mem, state["jobs"], policy, sampled_at=40)
+        self.assertEqual((snap["cpu"]["free"], snap["cpu"]["reserved_unused"], snap["cpu"]["elastic_unused"]),
+                         (13, 3, 99))
+        grants = schedule(state, dict(snap, gpus=[]), policy, 40)["grants"]
+        self.assertEqual([(g["job"], g["cpus"]) for g in grants], [("prep", 8)])
+        for busy, ema in [(125, 65), (10, 125)]:
+            snap = account_host(dict(cpu, busy=busy, busy_ema=ema), mem, residents, policy, 40)
+            self.assertFalse(schedule(state, dict(snap, gpus=[]), policy, 40)["grants"])
+
+    def test_cpu_reservation_survives_startup_and_missing_measurements(self):
+        cpu, mem = dict(ncores=16, busy=2, busy_ema=1), dict(available_mib=1000)
+        spec = job("active", cpus=8, state="running", started_at=100, observed_cpus=0)
+        def capacity(j, sample=130, host=cpu, policy=POLICY):
+            return account_host(host, mem, [j], policy, sample)["cpu"]
+        self.assertEqual(capacity(spec)["free"], 14)
+        self.assertEqual(capacity(spec, 129)["free"], 6)
+        for change in (dict(state="starting"), dict(state="orphaned"), dict(state="granted"),
+                       dict(kind="reserve"), dict(started_at=None), dict(res=dict(spec["res"], fixed_cpus=True))):
+            with self.subTest(change=change):
+                self.assertEqual(capacity(dict(spec, **change))["reserved_unused"], 8)
+        self.assertEqual(capacity(spec, policy=dict(POLICY, elastic=False))["reserved_unused"], 8)
+        self.assertEqual(capacity(spec, host=dict(ncores=16, busy_ema=2))["reserved_unused"], 8)
+        self.assertEqual(capacity(dict(spec, state="held"))["reserved_unused"], 0)
+        del spec["observed_cpus"]
+        self.assertEqual(capacity(spec)["reserved_unused"], 8)
+
+    def test_cpu_sample_reports_latest_interval_separately(self):
+        before = dict(ticks=100, idle=50)
+        latest = cpu_sample(before, dict(ncores=8, ticks=180, idle=70), 2, 0.5)
+        self.assertEqual(latest, dict(ncores=8, busy=6, busy_ema=4))
+        self.assertNotIn("busy", cpu_sample(before, dict(before, ncores=8), 4, 0.5))
 
     def test_memory_soft_limit(self):
         live = job("live", gpus=(0, 0), cpus=0, mem_mib=3000, state="running", observed_rss_mib=1000)

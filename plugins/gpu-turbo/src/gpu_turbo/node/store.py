@@ -136,7 +136,7 @@ def jobs(db, clause="", args=()):
 
 
 def save(db, job):
-    data = {k: v for k, v in job.items() if k not in ("id", "state", "observed_cpus", "observed_rss_mib")}
+    data = {k: v for k, v in job.items() if k not in ("id", "state", "started_at", "observed_cpus", "observed_rss_mib")}
     db.execute("UPDATE jobs SET state=?,data=? WHERE id=?", (job["state"], json.dumps(data), job["id"]))
 
 

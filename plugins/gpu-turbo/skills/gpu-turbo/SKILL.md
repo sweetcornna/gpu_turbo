@@ -49,7 +49,7 @@ description: 要用 GPU 或重 CPU 算力时先加载：训练、微调、超参
 ## 提交
 
 ```
-gtb submit [-H a,b] [--gpus N|MIN-MAX] [--vram 20G | --fixed-vram 20G] [--cpus N] [--mem 32G] [--name X] -- <命令>
+gtb submit [-H a,b] [--gpus N|MIN-MAX] [--vram 20G | --fixed-vram 20G] [--cpus N | --fixed-cpus N] [--mem 32G] [--name X] -- <命令>
 ```
 - 入队后立刻返回，每个任务一行：`<id>  <机器，或 held / undelivered>  <状态>  <name>`。不加 `-H` 时，任务会在 `.gpu-turbo.json` 里登记过的机器中自动落位；之后哪台机器先空出来，任务会被搬过去。实际输出：
   ```
@@ -71,7 +71,7 @@ gtb submit [-H a,b] [--gpus N|MIN-MAX] [--vram 20G | --fixed-vram 20G] [--cpus N
     hint: next time pass --vram 4G
   ```
   报大了（建议值比预留小 2G 及以上）或者没声明 `--vram` 时才有这一行。普通任务默认弹性。`--vram` 给启动估值，省略时优先参考历史，首次运行先持有卡上可排的全部显存。峰值稳定 5 分钟后，调度器参考本次和最近同类任务的峰值，再留 512 MiB，把多余空间让给同卡任务。已知后期需要保住一笔额度，用 `--fixed-vram 21G` 全程保留。
-- 纯 CPU 任务用 `--gpus 0`，再按需要加 `--cpus` / `--mem`。
+- 纯 CPU 任务用 `--gpus 0`，再按需要加 `--cpus` / `--mem`。普通批任务用 `--cpus N` 申请启动核数。运行满 30 秒且测得用量后，未用的核可分给其他任务。需要全程保留额度时用 `--fixed-cpus N`。交互式 `reserve` 全程保留 CPU 额度。
 - 常驻且计算量轻的服务加 `--light`，调度器会优先把它和别的任务合到同一张卡上。
 - 开了 MPS 的机器上（`gtb status` 里卡后面标 `mps`），单卡任务默认接入这张卡的 MPS，和同卡的任务真正并发。这时 `GPU_TURBO_MPS=1`，`CUDA_VISIBLE_DEVICES` 是 GPU UUID 而不是编号（同样不要覆盖；要编号看 `GPU_TURBO_GPUS`）；主机开了 `mps_mem_limit` 时，声明了 `--vram` 的任务超出预留会直接 CUDA OOM。任务自己起 MPS、用 CUDA IPC，或在 MPS 下出问题时，加 `--no-mps`。
 - `gtb run` = submit + 等它跑完 + 跟日志，只适合几分钟内就能跑完、而你马上要结果的活。
