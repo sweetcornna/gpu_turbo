@@ -114,10 +114,12 @@ class RuntimeTests(unittest.TestCase):
         self.assertTrue(res["ok"], res)
         return res["result"]
 
-    def spec(self, jid, command=":", cpu=False, reserve=False, **extras):
+    def spec(self, jid, command=":", cpu=False, reserve=False, cpus=1, **extras):
         j = dict(id=jid, project="p", name=jid, owner=dict(session="s"), retries_oom=0,
                  variants={"test": dict(cwd=str(self.home))}, res=dict(gpus=[0, 0] if cpu else [1, 1],
-                 vram_mib=20480, cpus=1), command=command, kind="reserve" if reserve else "batch")
+                 vram_mib=20480), command=command, kind="reserve" if reserve else "batch")
+        if cpus is not None:
+            j["res"]["cpus"] = cpus
         if not reserve:
             j["run_ids"] = [jid + "-1"]
         j.update(extras)
@@ -387,10 +389,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual({r[0] for r in self.db.execute("SELECT reason FROM runs")}, {"reboot"})
 
     def test_b11_environment(self):
-        gpu, cpu = self.spec("gpu", "env > gpu.env"), self.spec("cpu", "env > cpu.env", cpu=True)
-        for spec in (gpu, cpu):
-            del spec["res"]["cpus"]
-        self.submit(gpu, cpu)
+        self.submit(self.spec("gpu", "env > gpu.env", cpus=None), self.spec("cpu", "env > cpu.env", cpu=True, cpus=None))
         self.reaches("cpu", "succeeded")
         self.reaches("gpu", "succeeded")
         env = dict(line.split("=", 1) for line in (self.home / "gpu.env").read_text().splitlines() if "=" in line)
@@ -612,9 +611,11 @@ class RuntimeTests(unittest.TestCase):
 
     def test_b15_status_predicts_grant(self):
         self.gpus([0, 0])
-        self.prepared([self.spec("tenant", reserve=True)])
+        # Use the default GPU CPU preference. An explicit CPU requirement
+        # would make the predicted winner depend on the host's current load.
+        self.prepared([self.spec("tenant", reserve=True, cpus=None)])
         with acquire(self.home / "daemon.lock"):
-            self.submit(self.spec("large", reserve=True), self.spec("later", reserve=True))
+            self.submit(self.spec("large", reserve=True, cpus=None), self.spec("later", reserve=True, cpus=None))
             stale = store.meta(self.db, "raw")
             stale["ts"] -= 10
             store.put(self.db, "raw", stale)
@@ -650,8 +651,7 @@ class RuntimeTests(unittest.TestCase):
 
     def test_arrival_on_destination(self):
         self.configure(reserve_empty=1, reserve_patience_s=60)
-        spec = self.spec("next", reserve=True, prev="original", arrived_at=1, enqueued_at=1)
-        del spec["res"]["cpus"]
+        spec = self.spec("next", reserve=True, cpus=None, prev="original", arrived_at=1, enqueued_at=1)
         before = time.time()
         status = self.prepared([spec])
         j = status["jobs"][0]
@@ -662,10 +662,8 @@ class RuntimeTests(unittest.TestCase):
             result = kernel.schedule(status, status, status["policy"], j["arrived_at"] + age)
             self.assertEqual([g["job"] for g in result["grants"]], grants)
 
-    # The retry should depend only on card recovery, even on a busy test host.
-    @patch.object(kernel, "cpu_sample", return_value=dict(ncores=8, busy=0, busy_ema=0))
-    def test_missing_card_at_run_exit(self, _sample):
-        j = self.spec("victim", "echo CUDA_ERROR_OUT_OF_MEMORY; exit 1", retries_oom=1, run_ids=["r1", "r2"])
+    def test_missing_card_at_run_exit(self):
+        j = self.spec("victim", "echo CUDA_ERROR_OUT_OF_MEMORY; exit 1", cpus=None, retries_oom=1, run_ids=["r1", "r2"])
         status = self.prepared([j])
         saved = store.leases(self.db)
         self.launch_file(status, "victim")
