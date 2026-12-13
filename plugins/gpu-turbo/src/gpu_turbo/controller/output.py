@@ -2,7 +2,7 @@ from collections import Counter
 import json
 import time
 
-from gpu_turbo.kernel.lifecycle import scaled
+from gpu_turbo.kernel.lifecycle import FINISHED, claim_deadline, suggested_vram
 from .api import idle_line
 
 
@@ -83,7 +83,7 @@ def events_text(events):
         if word in ("failed", "oom", "lost", "timeout"):
             details.append("  next: gtb logs %s --tail 100" % jid)
         if kind in ("job.finished", "job.cancelled") and peaks and max(peaks) > 0:
-            size = (scaled(max(peaks), 115) + 512 + 1023) // 1024
+            size = (suggested_vram(max(peaks)) + 1023) // 1024
             if ("declared_vram_mib" in d and d["declared_vram_mib"] is None or
                     reserved and max(reserved) >= (size + 2) * 1024):
                 details.append("  hint: next time pass --vram %dG" % size)
@@ -175,13 +175,16 @@ def jobs_table(out):
     return "\n".join(lines + [h + " unreachable" for h in out["unreachable"]])
 
 
+def latest_leases(leases):
+    return [l for l in leases if l["granted_at"] == leases[-1]["granted_at"]]
+
+
 def job_info(out):
     j = out["job"]
     label = j["id"] + (" (was %s)" % out["was"] if out.get("was") else "")
     lines = [label + " (" + j["name"] + ")", "status=" + j["state"] + field("host", j.get("host")) +
              field("project", j["project"]) + field("blocked_reason", j.get("blocked_reason")) + field("reason", j.get("reason"))]
-    leases = out["leases"]
-    current = [l for l in leases if l["granted_at"] == leases[-1]["granted_at"]]
+    current = latest_leases(out["leases"])
     reserved, peak = allocation(j, current)
     resources = field("gpu", joined([l["gpu_index"] for l in current] or j.get("gpus", [])))
     resources += field("reserved", reserved) + field("peak", peak)
@@ -203,12 +206,11 @@ def waited(items):
     for item in items:
         j = item["job"]
         data = dict(name=j["name"], state=j["state"], reason=j.get("reason"), gpus=j.get("gpus", []))
-        leases = item["leases"]
-        leases = [l for l in leases if l["granted_at"] == leases[-1]["granted_at"]]
+        leases = latest_leases(item["leases"])
         kind = "job." + j["state"]
         if j["state"] == "granted":
-            data.update(claim_by=max(j["granted_at"], j.get("last_end", 0)) + j["claim_ttl_s"])
-        elif j["state"] in ("succeeded", "failed", "oom", "lost", "timeout", "cancelled", "released", "rejected", "expired"):
+            data.update(claim_by=claim_deadline(j))
+        elif j["state"] in FINISHED:
             kind = "job.finished"
             data["declared_vram_mib"] = j.get("declared_vram_mib", j["res"]["vram_mib"])
             if item["runs"]:

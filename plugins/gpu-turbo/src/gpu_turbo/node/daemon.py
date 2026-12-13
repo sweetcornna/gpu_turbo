@@ -10,7 +10,7 @@ import time
 import traceback
 
 from gpu_turbo import kernel
-from gpu_turbo.kernel.lifecycle import profile_key, scaled
+from gpu_turbo.kernel.lifecycle import claim_deadline, profile_key, suggested_vram
 from . import mps, probe, store
 from .common import acquire, atomic, locked, node_command, read_json, service_env
 from .supervisor import orphan_signal
@@ -46,7 +46,7 @@ def grant(db, home, status, now):
         if any(str(l.get("gpu_uuid", "")).startswith("NPU-") for l in g["leases"]):
             data["accelerator"] = "npu"
         if state == "granted":
-            data["claim_by"] = now + j["claim_ttl_s"]
+            data["claim_by"] = claim_deadline(j)
         store.event(db, p["host"], "job.granted", j, data, now)
         store.save(db, j)
     for jid, fields in decision["queue"].items():
@@ -109,7 +109,7 @@ def finish(db, j, r, state, reason, code, end, status, launch_failed=False):
         data["runtime_s"] = max(0, end - r["started_at"])
     data["declared_vram_mib"] = j.get("declared_vram_mib", j["res"]["vram_mib"])
     if mine:
-        data["suggested_vram_mib"] = scaled(max(data["peak_mib"]), 115) + 512
+        data["suggested_vram_mib"] = suggested_vram(max(data["peak_mib"]))
     db.execute("UPDATE runs SET state=?,reason=?,ended_at=?,exit_code=? WHERE run_id=?",
                (state, reason, end, code, r["run_id"]))
     j.update(state=state, reason=reason, last_end=end, run=None, expiring=False)
@@ -273,8 +273,8 @@ def reconcile_queue(db, p, now, jobs):
                     j["queued_at"] = now
                 data = action
         else:
-            expiry = max(j["granted_at"], j.get("last_end", 0)) + j["claim_ttl_s"]
-            if kernel.claim_expired(j, j["granted_at"], j.get("last_end"), False, now):
+            expiry = claim_deadline(j)
+            if now > expiry:
                 store.release(db, j, now)
                 j["state"], kind = "expired", "lease.expired"
             elif not j["expiring"] and expiry - now <= min(60, j["claim_ttl_s"] / 2):

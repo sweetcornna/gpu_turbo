@@ -4,10 +4,16 @@ from .capacity import retry_ceiling
 
 
 VRAM_HEADROOM_MIB = 512
+FINISHED = ["succeeded", "failed", "oom", "lost", "timeout", "cancelled", "expired", "released", "rejected"]
+UNSUCCESSFUL = frozenset(FINISHED) - {"succeeded"}
 
 
 def scaled(mib, percent):
     return (mib * percent + 99) // 100
+
+
+def suggested_vram(peak_mib):
+    return scaled(peak_mib, 115) + VRAM_HEADROOM_MIB
 
 
 def profile_key(job):
@@ -21,7 +27,7 @@ def request_mib(job, profiles):
     if declared is not None or job["res"]["exclusive"]:
         return declared
     peaks = profiles.get(profile_key(job), {}).get("peaks", [])
-    return scaled(max(peaks), 115) + VRAM_HEADROOM_MIB if any(peaks) else None
+    return suggested_vram(max(peaks)) if any(peaks) else None
 
 
 def elastic_vram(job, profiles, policy):
@@ -109,17 +115,21 @@ def oom_outcome(job, gpu_uuid, cards, profiles, policy):
 
 def dependency_action(job, states):
     parents = [states[p] for p in job["after"]]
-    if any(s in {"failed", "oom", "timeout", "cancelled", "lost", "released", "expired", "moved"}
-           for s in parents):
+    if any(s in UNSUCCESSFUL or s == "moved" for s in parents):
         return dict(state="cancelled", reason="dep_failed")
     if all(s == "succeeded" for s in parents):
         return dict(state="queued")
     return None
 
 
+def claim_deadline(job, granted_at=None, last_end=None):
+    if granted_at is None:
+        granted_at, last_end = job["granted_at"], job.get("last_end")
+    return max(granted_at, last_end or granted_at) + job["claim_ttl_s"]
+
+
 def claim_expired(job, granted_at, last_end, active_run, now):
-    since = granted_at if last_end is None else max(granted_at, last_end)
-    return not active_run and now - since > job["claim_ttl_s"]
+    return not active_run and now > claim_deadline(job, granted_at, last_end)
 
 
 def run_actions(job, run, utils, now, idle_warn_s):

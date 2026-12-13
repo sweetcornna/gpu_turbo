@@ -5,6 +5,7 @@ import subprocess
 import sys
 import time
 
+from gpu_turbo.kernel.lifecycle import UNSUCCESSFUL
 from gpu_turbo.node.common import VERSION, atomic, check, policy, policy_hash, read_json
 from . import local, migration, placement
 from .local import Failure, lock, paths, uid
@@ -106,7 +107,7 @@ class Client:
                 unavailable.append(str(exc))
                 continue
             state = parent["job"]["state"]
-            if state in ("failed", "oom", "lost", "cancelled", "expired", "released", "timeout", "rejected"):
+            if state in UNSUCCESSFUL:
                 local.outcomes(spec, None, "cancelled", "dep_failed")
                 self.forget(path)
                 return
@@ -340,18 +341,22 @@ class Client:
             raise Failure("unknown group " + group)
         return [item for jid, item in jobs.items() if jid not in successors]
 
+    def targets(self, ids):
+        for target in ids:
+            if target.startswith("g-"):
+                for host, job in self.group(target):
+                    yield job["id"], host
+            else:
+                yield target, None
+
     def parents(self, targets):
-        resolved = {}
-        pending = self.local_jobs()
-        for target in targets:
-            ids = [j["id"] for _, j in self.group(target)] if target.startswith("g-") else [target]
-            for jid in ids:
-                if jid in pending and pending[jid]["state"] != "rejected":
-                    job = pending[jid]
-                    host = None
-                else:
-                    host, job = self.dependency(jid)
-                resolved[job["id"]] = host, job
+        resolved, pending = {}, self.local_jobs()
+        for jid, _ in self.targets(targets):
+            if jid in pending and pending[jid]["state"] != "rejected":
+                host, job = None, pending[jid]
+            else:
+                host, job = self.dependency(jid)
+            resolved[job["id"]] = host, job
         return resolved
 
     def push_policy(self, h):

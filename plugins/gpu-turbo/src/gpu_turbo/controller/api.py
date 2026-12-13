@@ -5,6 +5,7 @@ import threading
 import subprocess
 import time
 
+from gpu_turbo.kernel.lifecycle import claim_deadline
 from gpu_turbo.node.store import LIVE_STATES
 from . import local, placement, watch
 from .client import Client
@@ -149,8 +150,7 @@ def stop_idle(session, project):
 
 
 def unclaimed_grants(session):
-    return [dict(id=j["id"], host=j["host"], gpus=j["gpus"],
-                 claim_by=max(j["granted_at"], j.get("last_end", 0)) + j["claim_ttl_s"])
+    return [dict(id=j["id"], host=j["host"], gpus=j["gpus"], claim_by=claim_deadline(j))
             for j in jobs(cached()) if j["session"] == session and j["state"] == "granted"]
 
 
@@ -220,12 +220,9 @@ def terminal_event(e):
 
 
 def actionable(e):
-    kind, data = e["kind"], e["data"]
-    if kind == "job.finished":
-        return data.get("job_state") not in ("queued", "granted")
-    return (kind in ("job.cancelled", "job.requeued", "lease.expiring", "lease.expired",
-                     "job.idle", "gpu.overcommit", "capacity.idle", "request.rejected") or
-            kind == "job.granted" and data.get("claim_by") is not None)
+    return (terminal_event(e) or e["kind"] in ("job.requeued", "lease.expiring", "job.idle",
+                                               "gpu.overcommit", "capacity.idle", "request.rejected") or
+            (e["kind"] == "job.granted" and e["data"].get("claim_by") is not None))
 
 
 def fresh_events(client, sid):

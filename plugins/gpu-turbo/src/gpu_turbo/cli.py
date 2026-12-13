@@ -16,9 +16,9 @@ from .controller import api, local, placement, watch
 from .controller.client import Client, pump_agent
 from .controller.local import Failure, uid
 from .controller.transport import follow_requests, parallel
+from .kernel.lifecycle import FINISHED
 from .node.common import LOG_CHUNK, VERSION, check
 
-FINISHED = ["succeeded", "failed", "oom", "lost", "timeout", "cancelled", "expired", "released", "rejected"]
 STARTED = ["running", "granted", "orphaned"] + FINISHED
 CODES = dict(rejected=125, cancelled=120, lost=121, timeout=122, oom=123)
 FOOTER = {"submit", "run", "reserve", "status", "capacity", "wait", "events", "ps", "cancel", "release"}
@@ -150,6 +150,25 @@ def expand(value, index):
     return value.replace("{i}", str(index)) if isinstance(value, str) and index is not None else value
 
 
+def job_resources(opt):
+    # JSONL rows can bypass argparse's mutually exclusive option groups.
+    res = dict(gpus=bounds(opt.gpus), exclusive=opt.exclusive, light=opt.light)
+    for name, field, parse in (("vram", "vram_mib", mib), ("mem", "mem_mib", mib), ("cpus", "cpus", int)):
+        normal, fixed = getattr(opt, name), getattr(opt, "fixed_" + name)
+        check(normal is None or fixed is None, "choose one of --%s and --fixed-%s" % (name, name))
+        value = normal if fixed is None else fixed
+        res[field] = parse(value) if value is not None else None
+        if fixed is not None:
+            check(res[field] > 0, "--fixed-%s requires a positive value" % name)
+            res["fixed_" + name] = True
+    if res["mem_mib"] is None:
+        res["mem_mib"] = 0
+    check(opt.fixed_vram is None or res["gpus"][0], "--fixed-vram requires GPUs")
+    if opt.no_mps:
+        res["mps"] = False
+    return res
+
+
 def job_spec(opt, ctx, client, index, group):
     variants = ctx["profile"].get("hosts", {})
     names = opt.host.split(",") if opt.host else list(variants)
@@ -170,39 +189,14 @@ def job_spec(opt, ctx, client, index, group):
         chosen[h] = dict(variant, env=dict(variant.get("env", {}), **env))
     cmd = None if opt.op == "reserve" else command(opt.command)
     check(opt.retries_oom >= 0, "--retries-oom must be nonnegative")
-    check(opt.vram is None or opt.fixed_vram is None, "choose one of --vram and --fixed-vram")
-    vram = opt.fixed_vram if opt.fixed_vram is not None else opt.vram
-    gpus = bounds(opt.gpus)
-    vram_mib = mib(vram) if vram is not None else None
-    if opt.fixed_vram is not None:
-        check(gpus[0] and vram_mib, "--fixed-vram requires GPUs and a positive size")
-    check(opt.cpus is None or opt.fixed_cpus is None, "choose one of --cpus and --fixed-cpus")
-    cpus = opt.cpus if opt.fixed_cpus is None else opt.fixed_cpus
-    if opt.fixed_cpus is not None:
-        check(cpus > 0, "--fixed-cpus requires a positive number of CPUs")
-    check(opt.mem is None or opt.fixed_mem is None, "choose one of --mem and --fixed-mem")
-    mem = opt.mem if opt.fixed_mem is None else opt.fixed_mem
-    mem_mib = mib(mem) if mem is not None else 0
-    if opt.fixed_mem is not None:
-        check(mem_mib > 0, "--fixed-mem requires a positive size")
     job = dict(id=uid("j"), group=group, array_index=index, owner=ctx["owner"],
                name=opt.name or (cmd.split()[0] if cmd else "reserve"), project=opt.project or ctx["project"],
                command=cmd, variants=chosen, kind="reserve" if opt.op == "reserve" else "batch",
                after=opt.after.split(",") if opt.after else [], priority=PRIORITY[opt.priority],
                tags=[opt.tag] if isinstance(opt.tag, str) else opt.tag, retries_oom=opt.retries_oom, enqueued_at=time.time(),
-               res=dict(gpus=gpus, cpus=cpus, mem_mib=mem_mib,
-                        exclusive=opt.exclusive, light=opt.light, vram_mib=vram_mib),
+               res=job_resources(opt),
                time_limit_s=duration(opt.time_limit) if opt.time_limit else None,
                idle_timeout_s=duration(opt.idle_timeout) if opt.idle_timeout else None)
-    if opt.fixed_vram is not None:
-        job["res"]["fixed_vram"] = True
-    if opt.fixed_cpus is not None:
-        job["res"]["fixed_cpus"] = True
-    if opt.fixed_mem is not None:
-        job["res"]["fixed_mem"] = True
-    if opt.no_mps:
-        # Sent only to opt out, so requests to hosts without MPS stay unchanged.
-        job["res"]["mps"] = False
     if cmd and not opt.name:
         job["profile"] = job["project"] + "/" + local.digest(re.sub(r"\d+", "#", cmd))[:16]
     if cmd:
@@ -339,33 +333,31 @@ def wait_ids(a, client):
     end = None if a.timeout is None else time.monotonic() + a.timeout
     states = STARTED if a.until == "started" else FINISHED
     items = []
-    for target in a.ids:
-        ids = [(j["id"], h) for h, j in client.group(target)] if target.startswith("g-") else [(target, None)]
-        for jid, preferred in ids:
-            original = jid
+    for jid, preferred in client.targets(a.ids):
+        original = jid
+        while True:
+            h, item = client.info(jid, preferred)
+            j = item["job"]
+            jid = j["id"]
+            if j["state"] in states:
+                if jid != original:
+                    item["job"] = dict(j, was=original)
+                items.append(item)
+                break
             while True:
-                h, item = client.info(jid, preferred)
-                j = item["job"]
-                jid = j["id"]
-                if j["state"] in states:
-                    if jid != original:
-                        item["job"] = dict(j, was=original)
-                    items.append(item)
+                api.background_pump(local.cache(), 20)
+                remaining = 20 if end is None else min(20, end - time.monotonic())
+                if remaining <= 0:
+                    return dict(jobs=[x["job"] for x in items], timed_out=True), 124
+                if h is None:
+                    time.sleep(min(1, remaining))
                     break
-                while True:
-                    api.background_pump(local.cache(), 20)
-                    remaining = 20 if end is None else min(20, end - time.monotonic())
-                    if remaining <= 0:
-                        return dict(jobs=[x["job"] for x in items], timed_out=True), 124
-                    if h is None:
-                        time.sleep(min(1, remaining))
-                        break
-                    # Quiet intervals need only the shared watch, not another
-                    # info RPC per job. Resolve moves and final outcomes normally.
-                    changed = watch.ready(client, h, dict(id=jid, states=states + ["moved"]), remaining)
-                    if changed or j["state"] == "migrating" or (end is not None and time.monotonic() >= end):
-                        break
-                preferred = h
+                # Quiet intervals need only the shared watch, not another
+                # info RPC per job. Resolve moves and final outcomes normally.
+                changed = watch.ready(client, h, dict(id=jid, states=states + ["moved"]), remaining)
+                if changed or j["state"] == "migrating" or (end is not None and time.monotonic() >= end):
+                    break
+            preferred = h
     out = dict(jobs=[x["job"] for x in items])
     if not a.json:
         out["wait_text"] = waited(items)
@@ -386,7 +378,130 @@ def notify(text):
     print("warning: codex queue 通知失败", file=sys.stderr)
 
 
-def dispatch(a, client, ctx, as_json):
+def submit_cmd(a, client, ctx):
+    sid = ctx["session"]
+    batch = list(specs(a, ctx, client))
+    ctx["project"] = batch[0]["project"]
+    if a.op == "run":
+        ctx["following"].enter_context(local.follow_terminals(sid, [batch[0]["id"]]))
+    out = placement.place(client, batch, ctx, a.sync)
+    if not a.json and out.get("undelivered"):
+        rows = {j["id"]: j for j in out["jobs"] + out.pop("undelivered")}
+        out["jobs"] = [rows[j["id"]] for j in batch]
+    if a.op == "submit":
+        if not a.json and a.array and len(batch) > 8:
+            out["compact_array"] = True
+        out["needs_waiter"] = not api.has_live_waiter(sid)
+    if "error" in out:
+        return out, 125
+    if a.op == "run":
+        j = out["jobs"][0]
+        with follow_requests():
+            return follow(client, j["id"], j.get("host"), None, not a.json, True, True)
+    return out, 0
+
+
+def ps_cmd(a, client, ctx):
+    check(a.history >= 0, "--history must be nonnegative")
+    filters = dict(details=True, history=a.history)
+    if a.project or not a.all:
+        filters["project"] = a.project or ctx["project"]
+    pages = parallel(client.hosts, lambda h: client.deployed(h, "list", **filters))
+    rows = {j["id"]: j for r in pages.values() for j in r.get("jobs", [])}
+    local.job_index(list(rows.values()))
+    for jid, job in client.local_jobs().items():
+        if jid not in rows or (job["state"] == "undelivered" and not job.get("prev")):
+            rows[jid] = job
+    current, past = [], []
+    for j in rows.values():
+        if "project" in filters and j["project"] != filters["project"]:
+            continue
+        (past if j["state"] in FINISHED or j["state"] == "moved" else current).append(j)
+    past.sort(key=lambda j: j.get("ended_at", j.get("last_end", j["enqueued_at"])), reverse=True)
+    return dict(jobs=current + past[:a.history], unreachable=[h for h, r in pages.items() if "unreachable" in r]), 0
+
+
+def cancel_cmd(a, client, sid):
+    cancelled, was = [], {}
+    for jid, _ in client.targets(a.ids):
+        current = jid
+        if not client.cancel_pending(jid, sid):
+            host, item = client.info(jid)
+            if host is not None:
+                current, = client.write(host, "cancel", id=item["job"]["id"], requested_by=sid)["ids"]
+        cancelled.append(current)
+        if current != jid:
+            was[current] = jid
+    return dict(ids=list(dict.fromkeys(cancelled)), **(dict(was=was) if was else {})), 0
+
+
+def job_cmd(a, client, sid):
+    h, item = client.info(a.id)
+    jid = item["job"]["id"]
+    if a.op == "info":
+        index = local.job_index()
+        job = item["job"]
+        item["dependencies"] = index.get(jid, {}).get("after", job["after"])
+        item["dependents"] = sorted(set(item.get("dependents", [])) |
+                                    {key for key, row in index.items() if jid in row.get("after", [])})
+        chain = list(reversed(item.get("chain", [jid])))
+        prev = index.get(chain[-1], {}).get("prev") if len(chain) > 1 else job.get("prev")
+        while prev:
+            chain.append(prev)
+            prev = index.get(prev, {}).get("prev")
+        item["chain"] = list(reversed(chain))
+        return item, 0
+    if h is None:
+        raise Failure(jid + " has no host")
+    if a.op == "release":
+        return client.write(h, "release", id=jid, requested_by=sid), 0
+    run_id = uid("r")
+    result = client.write(h, "exec", id=jid, run_id=run_id, command=command(a.command))
+    if not a.detach:
+        with follow_requests():
+            return follow(client, jid, h, None, not a.json, True, run_id=run_id)
+    return result, 0
+
+
+def wait_cmd(a, client, ctx):
+    sid = ctx["session"]
+    if a.ids:
+        ctx["following"].enter_context(local.follow_terminals(sid, a.ids))
+        return wait_ids(a, client)
+    old_handler = signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    try:
+        if not api.register_waiter(sid, "wait"):
+            return dict(message="gtb: waiter already running — nothing to do"), 0
+        try:
+            timeout = 1500 if a.timeout is None and not a.notify else a.timeout
+            events = api.wait_actionable(sid, ctx["project"], timeout)
+        finally:
+            api.clear_waiter(sid)
+    finally:
+        signal.signal(signal.SIGTERM, old_handler)
+    if events and a.notify:
+        notify(api.render(events).splitlines()[0])
+    return dict(events=events), 0 if events else 124
+
+
+def report_cmd(a, client):
+    since = max(0, time.time() - a.since)
+    hosts = parallel(client.hosts, lambda h: client.deployed(h, "report", since=since))
+    totals = {}
+    if a.by == "gpu":
+        totals = {h + "/" + k: v for h, r in hosts.items() for k, v in r.get("gpus", {}).items()}
+    else:
+        for h, result in hosts.items():
+            for project, values in result.get("projects", {}).items():
+                total = totals.setdefault(project if a.by == "project" else h, {})
+                for key, value in values.items():
+                    total[key] = total.get(key, 0) + value
+    return dict(by=a.by, totals=totals, idle_while_queue_empty_gpu_hours=sum(
+        r.get("idle_while_queue_empty_gpu_hours", 0) for r in hosts.values()),
+        unreachable=[h for h, r in hosts.items() if "unreachable" in r]), 0
+
+
+def dispatch(a, client, ctx):
     op, sid = a.op, ctx["session"]
     if op == "fleet":
         return fleet_cmd(a, client)
@@ -397,25 +512,7 @@ def dispatch(a, client, ctx, as_json):
             return dict(hosts=snaps), 0
         return api.capacity(ctx["project"], sid, snaps), 0
     if op in ("submit", "reserve", "run"):
-        batch = list(specs(a, ctx, client))
-        ctx["project"] = batch[0]["project"]
-        if op == "run":
-            ctx["following"].enter_context(local.follow_terminals(sid, [batch[0]["id"]]))
-        out = placement.place(client, batch, ctx, a.sync)
-        if not as_json and out.get("undelivered"):
-            rows = {j["id"]: j for j in out["jobs"] + out.pop("undelivered")}
-            out["jobs"] = [rows[j["id"]] for j in batch]
-        if op == "submit":
-            if not as_json and a.array and len(batch) > 8:
-                out["compact_array"] = True
-            out["needs_waiter"] = not api.has_live_waiter(sid)
-        if "error" in out:
-            return out, 125
-        if op == "run":
-            j = out["jobs"][0]
-            with follow_requests():
-                return follow(client, j["id"], j.get("host"), None, not as_json, True, True)
-        return out, 0
+        return submit_cmd(a, client, ctx)
     if op == "sync":
         variants = ctx["profile"].get("hosts", {})
         hosts = a.hosts or list(variants)
@@ -423,116 +520,29 @@ def dispatch(a, client, ctx, as_json):
         placement.sync_to(client, ctx, {h: variants[h] for h in client.select(hosts)})
         return dict(synced=hosts), 0
     if op == "ps":
-        check(a.history >= 0, "--history must be nonnegative")
-        filters = dict(details=True, history=a.history)
-        if a.project or not a.all:
-            filters["project"] = a.project or ctx["project"]
-        pages = parallel(client.hosts, lambda h: client.deployed(h, "list", **filters))
-        remote = {j["id"]: j for r in pages.values() for j in r.get("jobs", [])}
-        local.job_index(list(remote.values()))
-        rows = dict(remote)
-        for jid, job in client.local_jobs().items():
-            if jid not in rows or (job["state"] == "undelivered" and not job.get("prev")):
-                rows[jid] = job
-        current, past = [], []
-        for j in rows.values():
-            if "project" in filters and j["project"] != filters["project"]:
-                continue
-            (past if j["state"] in FINISHED or j["state"] == "moved" else current).append(j)
-        past.sort(key=lambda j: j.get("ended_at", j.get("last_end", j["enqueued_at"])), reverse=True)
-        return dict(jobs=current + past[:a.history], unreachable=[h for h, r in pages.items() if "unreachable" in r]), 0
+        return ps_cmd(a, client, ctx)
     if op == "cancel":
-        cancelled, was = [], {}
-        for target in a.ids:
-            ids = [j["id"] for _, j in client.group(target)] if target.startswith("g-") else [target]
-            for jid in ids:
-                if client.cancel_pending(jid, sid):
-                    cancelled.append(jid)
-                    continue
-                h, item = client.info(jid)
-                if h is None:
-                    cancelled.append(jid)
-                    continue
-                current, = client.write(h, op, id=item["job"]["id"], requested_by=sid)["ids"]
-                cancelled.append(current)
-                if jid != current:
-                    was[current] = jid
-        return dict(ids=list(dict.fromkeys(cancelled)), **(dict(was=was) if was else {})), 0
+        return cancel_cmd(a, client, sid)
     if op == "logs":
         check(a.tail is None or a.tail >= 0, "--tail must be nonnegative")
         with follow_requests(a.f):
-            result, _ = follow(client, a.id, None, a.tail, not as_json and a.f, a.f)
+            result, _ = follow(client, a.id, None, a.tail, not a.json and a.f, a.f)
         return result, 0
     if op in ("info", "release", "exec"):
-        h, item = client.info(a.id)
-        jid = item["job"]["id"]
-        if op == "info":
-            index = local.job_index()
-            job = item["job"]
-            item["dependencies"] = index.get(jid, {}).get("after", job["after"])
-            item["dependents"] = sorted(set(item.get("dependents", [])) |
-                                        {key for key, row in index.items() if jid in row.get("after", [])})
-            chain = list(reversed(item.get("chain", [jid])))
-            prev = index.get(chain[-1], {}).get("prev") if len(chain) > 1 else job.get("prev")
-            while prev:
-                chain.append(prev)
-                prev = index.get(prev, {}).get("prev")
-            item["chain"] = list(reversed(chain))
-            return item, 0
-        if h is None:
-            raise Failure(jid + " has no host")
-        args = dict(id=jid)
-        if op == "release":
-            args["requested_by"] = sid
-        if op == "exec":
-            args.update(run_id=uid("r"), command=command(a.command))
-        result = client.write(h, op, **args)
-        if op == "exec" and not a.detach:
-            with follow_requests():
-                return follow(client, jid, h, None, not as_json, True, run_id=args["run_id"])
-        return result, 0
+        return job_cmd(a, client, sid)
     if op == "wait":
-        if a.ids:
-            ctx["following"].enter_context(local.follow_terminals(sid, a.ids))
-            return wait_ids(a, client)
-        old_handler = signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-        try:
-            if not api.register_waiter(sid, "wait"):
-                return dict(message="gtb: waiter already running — nothing to do"), 0
-            try:
-                timeout = 1500 if a.timeout is None and not a.notify else a.timeout
-                events = api.wait_actionable(sid, ctx["project"], timeout)
-            finally:
-                api.clear_waiter(sid)
-        finally:
-            signal.signal(signal.SIGTERM, old_handler)
-        if events and a.notify:
-            notify(api.render(events).splitlines()[0])
-        return dict(events=events), 0 if events else 124
+        return wait_cmd(a, client, ctx)
     if op == "events":
-        return dict(pages=api.session_events(client, sid, history=True) if a.all else api.fresh_events(client, sid)), 0
+        pages = api.session_events(client, sid, history=True) if a.all else api.fresh_events(client, sid)
+        return dict(pages=pages), 0
     if op == "idle":
         with local.session(sid) as s:
             s["idle_acked"] = True
         return dict(ack=True), 0
     if op == "report":
-        since = max(0, time.time() - a.since)
-        hosts = parallel(client.hosts, lambda h: client.deployed(h, "report", since=since))
-        totals = {}
-        for h, r in hosts.items():
-            for p, v in r.get("projects", {}).items():
-                key = p if a.by == "project" else h
-                total = totals.setdefault(key, {})
-                for k, n in v.items():
-                    total[k] = total.get(k, 0) + n
-        if a.by == "gpu":
-            totals = {h + "/" + k: v for h, r in hosts.items() for k, v in r.get("gpus", {}).items()}
-        return dict(by=a.by, totals=totals, idle_while_queue_empty_gpu_hours=sum(
-            r.get("idle_while_queue_empty_gpu_hours", 0) for r in hosts.values()),
-            unreachable=[h for h, r in hosts.items() if "unreachable" in r]), 0
+        return report_cmd(a, client)
     client.pump()
     return dict(pumped=True), 0
-
 
 
 def event_output(state, pages, show_all):
@@ -634,7 +644,7 @@ def _main(argv, following):
         local.project_hosts(project, ctx["profile"].get("hosts", {}))
         with local.session(ctx["session"]) as state:
             state.update(agent=ctx["owner"]["agent"], cwd=ctx["cwd"], project=project, last_used=time.time())
-        out, code = dispatch(a, client, ctx, as_json)
+        out, code = dispatch(a, client, ctx)
         if a.op not in ("pump", "wait", "fleet"):
             api.background_pump(local.cache(), 20)
         timeout_text = not as_json and code == 124 and (out.get("timed_out") or out.get("events") == [])
