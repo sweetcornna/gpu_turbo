@@ -322,7 +322,7 @@ GPU_TURBO_MPS=0|1                 # 本次是否走主机的每卡 MPS（§8.5�
 `ssh <alias> python3 ~/.local/share/gpu-turbo/gpu_turbo.pyz node rpc` 从标准输入读取一个请求，向标准输出写一个响应。下方依次示意查询请求、成功响应和协议版本错误响应。
 
 ```jsonl
-{"v": 1, "op": "events", "args": {"cursor": 40}, "client": {"version": "0.2.18"}}
+{"v": 1, "op": "events", "args": {"cursor": 40}, "client": {"version": "0.2.19"}}
 {"ok": true, "result": {"events": [], "cursor": 40}}
 {"ok": false, "error": {"code": "version_mismatch", "message": "…"}}
 ```
@@ -587,7 +587,7 @@ hook 的行为（三家同一套逻辑，输入输出格式由 `--host` 适配�
 
 ```json
 {
-  "host": "l40", "ts": 1796462400.0, "boot_id": "…", "version": "0.2.18", "daemon_alive": true,
+  "host": "l40", "ts": 1796462400.0, "boot_id": "…", "version": "0.2.19", "daemon_alive": true,
   "policy": {"cpu_reserve": 2, "mem_reserve_mib": 8192, "clean_threshold_mib": 1536, "vram_margin_mib": 512},
   "gpus": [{
     "index": 0, "uuid": "GPU-…", "name": "NVIDIA L40",
