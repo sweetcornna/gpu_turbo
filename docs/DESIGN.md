@@ -322,7 +322,7 @@ GPU_TURBO_MPS=0|1                 # 本次是否走主机的每卡 MPS（§8.5�
 | `wait` | 长轮询（<= 50 s）：给定任务到达某状态、或游标之后有匹配事件时返回 |
 | `watch` | 一次最多检查 256 个任务状态或会话事件游标，最多等 5 秒。只返回就绪条件的位置，保持既有 `wait` 接口兼容 |
 | `events` | 游标之后的事件，按 session / project 过滤 |
-| `logs` | 按 offset 取一段日志 |
+| `logs` | 按字节 offset 读取。首段支持 `tail` 指定末尾行数，节点从文件尾按 64 KiB 分块定位，后续按返回的绝对 offset 续读。旧节点忽略该字段时由客户端截取 |
 | `migrate_out` / `migrate_done` | §8.4 |
 | `set_policy` / `shutdown` / `report` | 策略、升级、账本聚合 |
 

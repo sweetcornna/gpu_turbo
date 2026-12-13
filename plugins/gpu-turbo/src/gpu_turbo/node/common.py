@@ -14,6 +14,7 @@ import time
 VERSION = "0.2.18"
 WATCH_BATCH = 256
 WATCH_SECONDS = 5
+LOG_CHUNK = 65536
 DEFAULTS = dict(vram_margin_mib=512, foreign_headroom_mib=2048, clean_threshold_mib=256,
                 squeeze_foreign=True, reserve_empty=0, reserve_patience_s=600, starvation_after_s=600,
                 gpus_allowed=None, elastic=True, cpu_reserve=2, mem_reserve_mib=8192, mem_limit_mib=None,

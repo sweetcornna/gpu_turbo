@@ -8,7 +8,7 @@ import time
 from gpu_turbo import kernel
 from gpu_turbo.kernel.lifecycle import profile_key
 from . import daemon, mps, probe, store
-from .common import (VERSION, WATCH_BATCH, WATCH_SECONDS, atomic, check, identifier, locked,
+from .common import (LOG_CHUNK, VERSION, WATCH_BATCH, WATCH_SECONDS, atomic, check, identifier, locked,
                      number, policy, policy_hash, strings)
 
 WRITES = {"submit", "exec", "cancel", "release", "set_policy", "shutdown", "migrate_out", "migrate_done"}
@@ -343,6 +343,50 @@ def list_jobs(db, a):
     return dict(jobs=rows)
 
 
+def tail_offset(f, lines):
+    """Find the suffix matching bytes.splitlines(keepends=True) in bounded memory."""
+    end = size = f.seek(0, 2)
+    if not lines:
+        return size
+    while end:
+        start = max(0, end - LOG_CHUNK)
+        f.seek(start)
+        chunk = f.read(end - start)
+        # Leave an initial LF for the preceding block in case it follows CR.
+        if start and chunk.startswith(b"\n"):
+            start += 1
+            chunk = chunk[1:]
+        breaks = [m.end() for m in re.finditer(rb"\r\n?|\n", chunk) if start + m.end() < size]
+        if len(breaks) >= lines:
+            return start + breaks[-lines]
+        lines -= len(breaks)
+        end = start
+    return 0
+
+
+def log_chunk(db, a):
+    if "run_id" in a:
+        row = db.execute("SELECT log FROM runs WHERE run_id=?", (identifier(a["run_id"]),)).fetchone()
+    else:
+        row = db.execute("SELECT log FROM runs WHERE job_id=? ORDER BY n DESC LIMIT 1",
+                         (identifier(a["id"]),)).fetchone()
+    check(row, "unknown run")
+    offset, limit = a.get("offset", 0), a.get("limit", LOG_CHUNK)
+    check(type(offset) is int and offset >= 0 and type(limit) is int and limit > 0, "invalid offset or limit")
+    tail = a.get("tail")
+    check(tail is None or (type(tail) is int and tail >= 0 and not offset), "invalid tail")
+    try:
+        with Path(row[0]).open("rb") as f:
+            if tail is not None:
+                offset = tail_offset(f, tail)
+            f.seek(offset)
+            data = f.read(limit)
+    except FileNotFoundError:
+        data = b""
+    return dict(text=data.decode(errors="replace"), data_b64=base64.b64encode(data).decode(),
+                offset=offset + len(data))
+
+
 def read_op(db, home, op, a, p):
     if op == "hello":
         return dict(version=VERSION, content_hash=package_hash(), v=1, policy_hash=policy_hash(p), daemon_alive=locked(home / "daemon.lock"))
@@ -365,6 +409,9 @@ def read_op(db, home, op, a, p):
         return wait(db, a)
     if op == "watch":
         return watch(db, a)
+    if op == "logs":
+        # Release the SQLite read snapshot before scanning a large file.
+        return log_chunk(db, a)
     with store.transaction(db):
         if op == "events":
             return event_page(db, a)
@@ -381,23 +428,6 @@ def read_op(db, home, op, a, p):
             candidates = store.jobs(db, "WHERE data LIKE ?", ("%" + json.dumps(j["id"]) + "%",))
             dependents = [other["id"] for other in candidates if j["id"] in other["after"]]
             return dict(job=j, runs=runs, leases=ls, dependents=dependents)
-        if op == "logs":
-            if "run_id" in a:
-                r = db.execute("SELECT log FROM runs WHERE run_id=?", (identifier(a["run_id"]),)).fetchone()
-            else:
-                r = db.execute("SELECT log FROM runs WHERE job_id=? ORDER BY n DESC LIMIT 1",
-                               (identifier(a["id"]),)).fetchone()
-            check(r, "unknown run")
-            offset, limit = a.get("offset", 0), a.get("limit", 65536)
-            check(type(offset) is int and offset >= 0 and type(limit) is int and limit > 0, "invalid offset or limit")
-            path = Path(r[0])
-            data = b""
-            if path.exists():
-                with path.open("rb") as f:
-                    f.seek(offset)
-                    data = f.read(limit)
-            return dict(text=data.decode(errors="replace"), data_b64=base64.b64encode(data).decode(),
-                        offset=offset + len(data))
         if op == "report":
             since = a.get("since", 0)
             check(number(since), "invalid since")

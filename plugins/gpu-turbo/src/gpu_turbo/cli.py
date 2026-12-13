@@ -16,7 +16,7 @@ from .controller import api, local, placement, watch
 from .controller.client import Client, pump_agent
 from .controller.local import Failure, uid
 from .controller.transport import follow_requests, parallel
-from .node.common import VERSION, check
+from .node.common import LOG_CHUNK, VERSION, check
 
 FINISHED = ["succeeded", "failed", "oom", "lost", "timeout", "cancelled", "expired", "released", "rejected"]
 STARTED = ["running", "granted", "orphaned"] + FINISHED
@@ -263,21 +263,25 @@ def exitcode(item):
     return CODES.get(state, 0)
 
 
-def read_logs(client, h, run, offset):
+def read_logs(client, h, run, offset, tail=None):
     buf = bytearray()
+    options = {} if tail is None else dict(tail=tail)
     while True:
-        r = client.read(h, "logs", run_id=run, offset=offset)
+        r = client.read(h, "logs", run_id=run, offset=offset, **options)
+        options.clear()
         data = base64.b64decode(r["data_b64"])
         buf.extend(data)
         offset = r["offset"]
-        if len(data) < 65536:
+        if len(data) < LOG_CHUNK:
+            # Older nodes ignore tail and send from the beginning.
+            if tail is not None and offset == len(buf):
+                buf = b"".join(buf.splitlines(keepends=True)[-tail:]) if tail else b""
             return bytes(buf), offset
 
 
 def follow(client, jid, h, tail, streaming, follow_mode, run_mode=False, run_id=None):
     chunks, offsets = [], {}
     original = jid
-    first = True
     while True:
         h, item = client.info(jid, h)
         jid = item["job"]["id"]
@@ -288,15 +292,13 @@ def follow(client, jid, h, tail, streaming, follow_mode, run_mode=False, run_id=
             runs = [r for r in item["runs"] if r["run_id"] == run_id]
         for r in runs:
             rid = r["run_id"]
-            data, offsets[rid] = read_logs(client, h, rid, offsets.get(rid, 0))
-            if first and tail is not None:
-                data = b"".join(data.splitlines(keepends=True)[-tail:]) if tail else b""
+            data, offsets[rid] = read_logs(client, h, rid, offsets.get(rid, 0), tail)
             if streaming:
                 sys.stdout.write(data.decode(errors="replace"))
                 sys.stdout.flush()
             else:
                 chunks.append(data)
-        first = False
+        tail = None
         if not follow_mode or item["job"]["state"] in FINISHED or (
                 item["job"]["kind"] == "reserve" and runs and runs[-1]["ended_at"] is not None):
             result = dict(id=jid, log=b"".join(chunks).decode(errors="replace"), state=item["job"]["state"])

@@ -1,4 +1,4 @@
-from contextlib import redirect_stderr
+from contextlib import closing, redirect_stderr
 import io
 import json
 import os
@@ -142,6 +142,36 @@ class FollowAndWait(ControllerFixture):
 
 class DatabaseCloseout(ControllerFixture):
     transport = Nodes
+
+    def test_tail_reads_only_the_suffix_and_resumes_at_absolute_offset(self):
+        row, = self.call("submit", "-H", "a", "--", "true")["jobs"]
+        self.t.tick("a")
+        log = self.dir / "large.log"
+        with closing(self.t.db("a")) as db:
+            db.execute("UPDATE runs SET log=?", (str(log),))
+            rid, = db.execute("SELECT run_id FROM runs").fetchone()
+        log.write_bytes(b"prefix\n" * 50000 + "one\n末行\n".encode())
+        self.t.calls.clear()
+        self.assertEqual(self.call("logs", row["id"], "--tail", "2")["log"], "one\n末行\n")
+        self.assertEqual(self.t.calls.count(("a", "logs")), 1)
+        self.assertEqual(self.call("logs", row["id"], "--tail", "0")["log"], "")
+        read = self.client.read
+        def older_node(h, op, **args):
+            args.pop("tail", None)
+            return read(h, op, **args)
+        with patch.object(self.client, "read", side_effect=older_node):
+            self.assertEqual(self.call("logs", row["id"], "--tail", "2")["log"], "one\n末行\n")
+        # A CRLF straddling the 64 KiB block boundary counts as one newline.
+        log.write_bytes(b"start\rskip\r\n" + b"x" * 65535)
+        result = self.client.read("a", "logs", run_id=rid, tail=2, limit=6)
+        self.assertEqual(result["text"], "skip\r\n")
+        self.assertEqual(result["offset"], 12)
+        self.assertEqual(self.call("logs", row["id"], "--tail", "2")["log"], "skip\r\n" + "x" * 65535)
+        end = self.client.read("a", "logs", run_id=rid, tail=0)["offset"]
+        self.assertEqual(end, log.stat().st_size)
+        with log.open("ab") as f:
+            f.write(b"\nnext")
+        self.assertEqual(self.client.read("a", "logs", run_id=rid, offset=end)["text"], "\nnext")
 
     def test_only_requesting_session_skips_cancel_and_release(self):
         own, other = self.call("submit", "-H", "a", "--array", "1-2", "--", "true")["jobs"]
