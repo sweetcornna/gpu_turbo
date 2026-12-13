@@ -73,7 +73,7 @@
 
 ### 5.1 Job
 
-```json
+```jsonc
 {
   "id": "j-3k9x2m7q",
   "prev": null,                      // 搬迁前的 id（每跳换新 id）
@@ -91,7 +91,8 @@
   "after": [],                       // 依赖的 job id（宿主机上只含同机依赖；跨机依赖由 controller 持有，见 §9.3）
   "res": {
     "gpus": [1, 1],                  // [min, max]；[0, 0] = 纯 CPU
-    "vram_mib": null,                // null = 未声明（画像 → 否则整卡后瘦身）
+    "vram_mib": null,                // null 或 0 按历史估值，缺少历史时见 §6.4
+    "fixed_vram": false,             // true = 全程保留指定的每卡显存
     "exclusive": false,              // 整张干净卡，之后也不许别人进
     "light": false,                  // 计算轻（常驻服务），优先合卡
     "mps": true,                     // false = 不走主机的每卡 MPS（§8.5）；只在开启 MPS 的主机上有作用
@@ -305,11 +306,13 @@ GPU_TURBO_MPS=0|1                 # 本次是否走主机的每卡 MPS（§8.5�
 
 ### 8.3 rpc
 
-`ssh <alias> python3 ~/.local/share/gpu-turbo/gpu_turbo.pyz node rpc`，stdin 一个 JSON 请求，stdout 一个 JSON 响应：
+启动标记与当前系统一致时，读请求直接使用 SQLite WAL 中已提交的数据。首次初始化或重启恢复才需要在写事务内再次核对启动标记。并发的 `watch` 无需排在调度写事务之后。
 
-```json
-{"v": 1, "op": "submit", "req_id": "r-…", "args": {...}, "client": {"version": "0.1.0", "policy_hash": "…"}}
-{"ok": true, "result": {...}}
+`ssh <alias> python3 ~/.local/share/gpu-turbo/gpu_turbo.pyz node rpc` 从标准输入读取一个请求，向标准输出写一个响应。下方依次示意查询请求、成功响应和协议版本错误响应。
+
+```jsonl
+{"v": 1, "op": "events", "args": {"cursor": 40}, "client": {"version": "0.2.18"}}
+{"ok": true, "result": {"events": [], "cursor": 40}}
 {"ok": false, "error": {"code": "version_mismatch", "message": "…"}}
 ```
 
@@ -362,7 +365,7 @@ gtb 默认让多个任务共卡，但不同进程在同一张卡上是分时运�
 | `mps_mem_limit` | false | 有 `--vram` 时按预留设 `CUDA_MPS_PINNED_DEVICE_MEM_LIMIT` |
 | `mps_dir` | `<状态目录>/mps` | pipe 与日志目录的根；Unix socket 路径限 ~107 字节，过长就改短 |
 
-## 9. controller（Mac 端）
+## 9. controller（控制端）
 
 ### 9.1 fleet 配置 `~/.config/gpu-turbo/fleet.json`
 
@@ -373,7 +376,7 @@ gtb 默认让多个任务共卡，但不同进程在同一张卡上是分时运�
     "vram_margin_mib": 512, "foreign_headroom_mib": 2048, "clean_threshold_mib": 256,
     "squeeze_foreign": true, "reserve_empty": 0, "reserve_patience_s": 600,
     "starvation_after_s": 600, "elastic": true,
-    "cpu_reserve": 2, "mem_reserve_mib": 8192
+    "cpu_reserve": 2, "mem_reserve_mib": 8192, "slot_min_mib": 4096
   },
   "hosts": {
     "3090":   {"ssh": ["3090", "lab-3090"], "reserve_empty": 2, "scratch": "/data/me/gpu-turbo",
@@ -434,10 +437,12 @@ gtb sync [host…] / gtb pump
 gtb fleet init | deploy | doctor | autostart on|off | pump-agent on|off | uninstall
 gtb events [--all]                   打印本会话未展示的、需要处理的事件；没有时重印最近一批；--all 含 queued / granted / started 等全部事件
 gtb hook --host claude|codex|agy <event>     各平台 hook 的统一入口（读 stdin JSON）
-gtb install [--agent claude|codex|agy|all]   在 ~/.local/bin 放 gtb 启动脚本，并打印各平台的安装命令
+gtb install [--agent claude|codex|agy|all] [--apply]   写本地启动脚本，默认只打印插件安装命令
 ```
 
-资源选项：`-H/--host a,b`、`--gpus N|MIN-MAX`、`--vram 20G`、`--exclusive`、`--light`、`--no-mps`、`--cpus N | --fixed-cpus N`、`--mem 32G | --fixed-mem 32G`、`--tag fp8`、`--priority low|normal|high`、`--name`、`--project`、`--cwd`、`--env K=V`、`--time-limit D`、`--idle-timeout D`、`--retries-oom N`、`--sync`。数组里 `{i}` 展开为下标。`-f jobs.jsonl` 每行一个 JSON 对象：键是选项名（下划线形式，如 `vram`、`gpus`、`fixed_mem`、`after`、`name`），值是命令行上的写法（字符串），命令放在 `command`。
+资源选项包括 `-H/--host a,b`、`--gpus N|MIN-MAX`、`--vram 20G | --fixed-vram 20G`、`--exclusive`、`--light`、`--no-mps`、`--cpus N | --fixed-cpus N`、`--mem 32G | --fixed-mem 32G`、`--tag fp8`、`--priority low|normal|high`、`--name`、`--project`、`--cwd`、`--env K=V`、`--time-limit D`、`--idle-timeout D`、`--retries-oom N` 和 `--sync`。
+
+数组里 `{i}` 展开为下标。`-f jobs.jsonl` 每行一个 JSON 对象。键用下划线形式的选项名，如 `fixed_mem`，值可按命令行写成字符串。命令放在 `command`。提交和运行时缺少命令或命令全为空白均返回 2，只有 `reserve` 创建交互预留。
 
 退出码：0 成功；2 用法错误；`run` 与单任务 `wait --for finished` 透传任务退出码；120 cancelled；121 lost；122 timeout；123 oom（重试耗尽）；124 wait 超时；125 传输错误或宿主机拒绝（投递结果未知时也是 125，并提示“已记入 outbox，不要重新提交”）；70 gtb 自身的未预料错误（只打一行 `gtb: internal error: …` 加日志路径与 `next: gtb fleet doctor`，不向 agent 打 traceback）；126 请求不可能被任何机器满足。
 
@@ -567,24 +572,27 @@ hook 的行为（三家同一套逻辑，输入输出格式由 `--host` 适配�
 
 ### A.1 `rpc status` 的结果
 
+下例节选一张卡和部分任务，主机内存单位为 MiB。出现 `mem.pause_reason` 时，查看系统可用内存、内存压力或近期 OOM。排队原因另见任务的 `blocked_reason`。
+
 ```json
 {
-  "host": "l40", "ts": 1796462400.0, "boot_id": "…", "version": "0.1.0", "daemon_alive": true,
-  "policy": {"…": "生效的主机策略"},
+  "host": "l40", "ts": 1796462400.0, "boot_id": "…", "version": "0.2.18", "daemon_alive": true,
+  "policy": {"cpu_reserve": 2, "mem_reserve_mib": 8192, "clean_threshold_mib": 1536, "vram_margin_mib": 512},
   "gpus": [{
     "index": 0, "uuid": "GPU-…", "name": "NVIDIA L40",
     "total_mib": 49140, "used_mib": 18177, "free_mib": 30335, "util": 77,
-    "healthy": true, "allowed": true, "class": "ext", "mps": false,
-    "external_mib": 18177, "sched_free_mib": 27775, "drain_job": null,
+    "healthy": true, "allowed": true, "class": "own", "mps": false,
+    "external_mib": 777, "sched_free_mib": 27223, "drain_job": null,
     "external": [{"pid": 782350, "user": "qj", "used_mib": 536}],
-    "leases": [{"job": "j-…", "run": "r-…", "project": "…", "session": "…", "name": "…",
+    "leases": [{"job": "j-active", "run": "r-…", "project": "…", "session": "…", "name": "…",
                 "reserved_mib": 20000, "observed_mib": 17400, "peak_mib": 17650, "util": 96,
                 "exclusive": false, "elastic": false, "mps": false, "granted_at": 1796460000.0}]
   }],
   "cpu": {"ncores": 128, "busy": 28.0, "busy_ema": 27.3, "reserved_unused": 2.0, "elastic_unused": 12.5, "free": 96.0},
-  "mem": {"total_mib": 386582, "available_mib": 137793, "free_mib": 120000, "managed_mib": 80000,
-          "reserved_unused_mib": 9601, "elastic_unused_mib": 16384},
-  "jobs": [{"id": "j-…", "prev": null, "state": "queued", "kind": "batch", "project": "…", "session": "…",
+  "mem": {"total_mib": 386582, "available_mib": 137793, "free_mib": 89534, "managed_mib": 80000,
+          "reserved_unused_mib": 9601, "elastic_unused_mib": 16384, "headroom_mib": 38658,
+          "committed_mib": 96384, "commit_limit_mib": 347924, "large_job_mib": 32768, "large_starting": false},
+  "jobs": [{"id": "j-queued", "prev": null, "state": "queued", "kind": "batch", "project": "…", "session": "…",
             "group": null, "name": "…", "priority": 50, "enqueued_at": 1796462000.0,
             "starving": false, "pinned": false, "blocked_reason": "need 40000 MiB on 1 GPU; best is GPU2 with 4198",
             "res": {"…": "同 §5.1"}, "gpus": [], "hosts": ["3090", "l40"]}]
@@ -594,6 +602,8 @@ hook 的行为（三家同一套逻辑，输入输出格式由 `--host` 适配�
 `jobs` 只含非终态任务。结果里另有 `profiles`（画像表）和 `last_grant_at`（各项目最近一次被授予的时间），使 controller 用 `kernel.schedule(status, status, status["policy"], now)` 能复现 daemon 的决定；任务条目同时带 kernel 需要的 `profile / skipped_since / retry_gpu_uuid / after / tags / claim_ttl_s / retries_oom` 等字段。
 
 ### A.2 空槽（`gtb capacity --json`；其他命令 `--json` 输出里的 `idle` 字段）
+
+CPU 空槽要求至少 1 个可排核且 `mem.free_mib > 0`。空槽提示只使用 60 秒内成功刷新的主机。控制端按请求发起时间处理乱序回复。失联、刷新超时或取消后可以保留任务位置用来恢复查询，旧容量不会触发空闲通知。
 
 ```json
 {
