@@ -310,9 +310,11 @@ def tick(db, home):
     with store.transaction(db, True):
         p = store.flush_policy(db, home)
     runs = db.execute("SELECT run_id,nonce FROM runs WHERE ended_at IS NULL").fetchall()
-    excluded = probe.service_pids(home, runs)
+    supervisors = {}
+    excluded = probe.service_pids(home, runs, supervisors)
     previous = store.meta(db, "raw", {})
-    raw = probe.measure(p, previous, runs, excluded, None if p.get("accelerator") == "npu" else mps.root(home, p))
+    raw = probe.measure(p, previous, runs, excluded, None if p.get("accelerator") == "npu" else mps.root(home, p),
+                        supervisors=supervisors)
     expired = []
     observed = {r["run_id"]: observe_run(home, r, excluded) for r in runs}
     now = time.time()

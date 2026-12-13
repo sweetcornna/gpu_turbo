@@ -52,7 +52,7 @@ def gpu_ancestor_nonce(path, excluded):
         path, fields = parent, parent_fields
 
 
-def service_pids(home, runs):
+def service_pids(home, runs, supervisors=None):
     pids = set()
     lock = home / "daemon.lock"
     if locked(lock):
@@ -63,8 +63,29 @@ def service_pids(home, runs):
         folder = home / "runs" / r["run_id"]
         started = folder / "started.json"
         if started.is_file() and locked(folder / "run.lock"):
-            pids.add(read_json(started)["pid"])
+            pid = read_json(started)["pid"]
+            pids.add(pid)
+            if supervisors is not None:
+                supervisors[r["nonce"]] = pid
     return pids
+
+
+def waited_ticks(fields):
+    # /proc/<pid>/stat fields 16 and 17 (cutime + cstime), after pid and comm.
+    return int(fields[13]) + int(fields[14])
+
+
+def supervisor_counters(supervisors):
+    # The subreaper can inherit orphaned workers. Its own CPU, RSS and PID
+    # must stay out of the marked processes used for tracking and signalling.
+    counters = {}
+    for nonce, pid in supervisors.items():
+        try:
+            fields = stat_fields(PROC / str(pid))
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            continue
+        counters[nonce] = ([pid, fields[19]], waited_ticks(fields))
+    return counters
 
 
 def processes(nonces, gpu_pids, excluded):
@@ -88,7 +109,7 @@ def processes(nonces, gpu_pids, excluded):
             if nonce in nonces:
                 fields = stat_fields(path)
                 result.setdefault(path.name, {}).update(nonce=nonce, start=fields[19],
-                    ticks=int(fields[11]) + int(fields[12]), rss=int(fields[21]))
+                    ticks=int(fields[11]) + int(fields[12]), child_ticks=waited_ticks(fields), rss=int(fields[21]))
             elif nonce is None and pid in gpu_pids:
                 owner = gpu_ancestor_nonce(path, excluded)
                 if owner in nonces:
@@ -98,7 +119,47 @@ def processes(nonces, gpu_pids, excluded):
     return result
 
 
-def measure(p, previous, runs, excluded, mps_root=None):
+def run_usage(procs, supervisors, previous, now, ncores):
+    elapsed = now - previous.get("clock", now)
+    hz = os.sysconf("SC_CLK_TCK")
+    page_mib = os.sysconf("SC_PAGE_SIZE") / 1048576
+    usage, totals, paired = {}, {}, {}
+    for pid, proc in procs.items():
+        if "nonce" not in proc:
+            continue
+        nonce = proc["nonce"]
+        u = usage.setdefault(nonce, dict(observed_rss_mib=0))
+        u["observed_rss_mib"] += proc["rss"] * page_mib
+        # A child's cumulative time moves to its parent at wait(). Sum across
+        # the whole run BEFORE differencing, including children new this tick.
+        totals[nonce] = totals.get(nonce, 0) + proc["ticks"] + proc.get("child_ticks", 0)
+        old = previous.get("procs", {}).get(pid, {})
+        if (old.get("start") == proc["start"] and old.get("nonce") == nonce
+                and elapsed > 0 and proc["ticks"] >= old["ticks"]):
+            paired[nonce] = paired.get(nonce, 0) + proc["ticks"] - old["ticks"]
+
+    counters = {}
+    for nonce, ticks in totals.items():
+        supervisor, waited = supervisors.get(nonce, (None, 0))
+        ticks += waited
+        old = previous.get("cpu_totals", {}).get(nonce)
+        if nonce in paired:
+            delta = paired[nonce]
+            if old and old["supervisor"] == supervisor:
+                # A worker may disappear one scan before its parent reaps it.
+                # Never charge that dip again, or lose surviving PIDs' progress.
+                ticks = max(ticks, old["ticks"] + delta)
+                extra = ticks - old["ticks"]
+                # Rebase impossible jumps (late historical counters) without
+                # attributing more than an entire host to this interval.
+                if extra <= ncores * (elapsed * hz + 1):
+                    delta = extra
+            usage[nonce]["observed_cpus"] = delta / hz / elapsed
+        counters[nonce] = dict(supervisor=supervisor, ticks=ticks)
+    return usage, counters
+
+
+def measure(p, previous, runs, excluded, mps_root=None, supervisors=None):
     backend, smi = detect_backend(p)
     failures = []
 
@@ -147,26 +208,16 @@ def measure(p, previous, runs, excluded, mps_root=None):
     mem = kernel.parse_meminfo((PROC / "meminfo").read_text())
     with (PROC / "stat").open() as counters:
         stat = kernel.parse_stat(counters.readline(), os.cpu_count())
+    reaped = supervisor_counters(supervisors or {})
     procs = processes({r["nonce"] for r in runs}, {a["pid"] for c in cards for a in c["apps"]}, excluded)
     now = time.monotonic()
     if previous:
         cpu = kernel.cpu_sample(previous["stat"], stat, previous["cpu"]["busy_ema"], 0.5)
     else:
         cpu = kernel.cpu_sample(dict(ticks=0, idle=0), stat, 0, 1)
-    elapsed = now - previous.get("clock", now)
-    usage = {}
-    for pid, proc in procs.items():
-        if "nonce" not in proc:
-            continue
-        u = usage.setdefault(proc["nonce"], dict(observed_rss_mib=0))
-        u["observed_rss_mib"] += proc["rss"] * os.sysconf("SC_PAGE_SIZE") / 1048576
-        old = previous.get("procs", {}).get(pid, {})
-        if (old.get("start") == proc["start"] and old.get("nonce") == proc["nonce"]
-                and elapsed > 0 and proc["ticks"] >= old["ticks"]):
-            seconds = (proc["ticks"] - old["ticks"]) / os.sysconf("SC_CLK_TCK")
-            u["observed_cpus"] = u.get("observed_cpus", 0) + seconds / elapsed
+    usage, totals = run_usage(procs, reaped, previous, now, cpu["ncores"])
     return dict(ts=time.time(), clock=now, stat=stat, cpu=cpu, mem=mem, cards=cards, procs=procs,
-                usage=usage, failures=failures, no_gpus=no_gpus)
+                usage=usage, cpu_totals=totals, failures=failures, no_gpus=no_gpus)
 
 
 def snapshot(db, home, p, raw):

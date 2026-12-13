@@ -452,6 +452,31 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(reconciled["leases"][0]["reserved_mib"], 21436)
         self.assertGreaterEqual(reconciled["sched_free_mib"], 2048)
 
+    def test_reaped_children_count_once_across_samples(self):
+        p = policy(self.home, self.settings)
+        hz = os.sysconf("SC_CLK_TCK")
+        parent = dict(nonce="work", start="10", ticks=5, child_ticks=500 * hz, rss=50)
+        child = dict(nonce="work", start="11", ticks=hz, child_ticks=hz, rss=20)
+        raw = {}
+        # First, a short child starts and finishes between samples. A second
+        # child is observed alive with 2 CPU seconds and reaped with 3.
+        for children, live, expected in [(500, False, None), (502, False, 2),
+                                         (502, True, 2), (505, False, 1), (505, False, 0)]:
+            procs = {"1": dict(parent, child_ticks=children * hz)}
+            if live:
+                procs["2"] = child
+            with patch.object(probe, "processes", return_value=procs):
+                prev = raw
+                if prev:
+                    prev["clock"] = time.monotonic() - 2
+                raw = probe.measure(p, prev, [{"nonce": "work"}], set())
+            usage = raw["usage"]["work"]
+            self.assertEqual(usage["observed_rss_mib"], (70 if live else 50) * os.sysconf("SC_PAGE_SIZE") / 1048576)
+            if expected is None:
+                self.assertNotIn("observed_cpus", usage)
+            else:
+                self.assertAlmostEqual(usage["observed_cpus"] * (raw["clock"] - prev["clock"]), expected)
+
     def test_only_a_paired_cpu_sample_can_lend_idle_cores_to_next_grant(self):
         p = policy(self.home, self.settings)
         tenant = self.spec("tenant", cpu=True)
@@ -679,8 +704,10 @@ class RuntimeTests(unittest.TestCase):
         self.assertIn(b"node\0daemon\0", Path("/proc/%d/cmdline" % pid).read_bytes())
         self.assertNotIn(b"GPU_TURBO_SESSION=", Path("/proc/%d/environ" % pid).read_bytes())
         rows = self.db.execute("SELECT * FROM runs").fetchall()
-        excluded = probe.service_pids(self.home, rows)
+        supervisors = {}
+        excluded = probe.service_pids(self.home, rows, supervisors)
         self.assertTrue({sup.pid, pid} <= excluded)
+        self.assertEqual(supervisors, {rows[0]["nonce"]: sup.pid})
         with patch.object(probe, "nonce_of", side_effect=lambda p: "outer" if p in (sup.pid, pid) else None):
             self.assertFalse(probe.processes({"outer"}, set(), excluded))
 
