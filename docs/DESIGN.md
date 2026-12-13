@@ -166,7 +166,9 @@ SQLite 表：`meta`、`requests`（req_id 去重，保留 24 h）、`jobs`、`ru
   - **ext**：`external > clean_threshold_mib`。
 - CPU 可排核数为 `ncores − cpu_reserve − max(busy, busy_ema) − reserved_unused`。`busy` 是最近一个整机采样区间的忙核数，`busy_ema` 是平滑值。`reserved_unused` 只累计仍须保留的未用核数。可借用的未用核数记作 `elastic_unused`，已体现在可排量里。
 - 主机内存的未用量为各活跃任务的 `max(0, mem_mib − observed_rss_mib)`。其中可借用的合计记作 `elastic_unused_mib`，仍需保留的合计记作 `reserved_unused_mib`。未测到有效常驻内存（RSS）时按零抵扣，并保留完整请求。
-- 系统可用量为 `MemAvailable − mem_reserve_mib − reserved_unused_mib`，已在物理内存中体现的 RSS 不再扣一次。任务记账总量为 `managed_mib = Σ RSS + reserved_unused_mib`，超出申请的用量同样计入。设置了软上限时，`free_mib` 取系统可用量与 `mem_limit_mib − managed_mib` 的较小值。未用额度只在上述两项中各释放一次。
+- 以 MiB 为单位，记物理内存为 T，策略系统预留为 R。所有满足条件的任务合计最多借出 `floor(T / 20)`，其余未用额度继续保留。`headroom_mib = max(floor(T / 10), R + elastic_unused_mib)`。即使全部借出额度同时被原任务用回，仍为系统保留至少 R。
+- `committed_mib = Σ max(申请量, RSS)`，`commit_limit_mib = T − max(floor(T / 10), R)`。所有活跃任务都参加总量检查，包括按固定额度运行、启动中和失去监管的任务。按实测计费的 `managed_mib = Σ RSS + reserved_unused_mib`，与 `elastic_unused_mib` 相加等于 `committed_mib`。
+- `free_mib` 取 `MemAvailable − headroom_mib − reserved_unused_mib`、`commit_limit_mib − committed_mib` 和可选的 `mem_limit_mib − managed_mib` 三者的最小值。RSS 已反映在 MemAvailable 中。可排量不为正时停止授予，包括零内存申请，已有任务继续运行。这个上限约束授予时的承诺，进程仍可能超出申请。
 
 ### 6.4 一个任务要多少显存
 
@@ -257,7 +259,9 @@ pass(now):
 
 普通批任务启动满 30 秒后，同一运行的进程在连续两次采样中可识别，整机忙核数也可测时，GTB 将未用的 CPU 额度开放给其他任务。首次采样、启动期、无法确认用量、失去监管、交互式预留及 `--fixed-cpus N` 都按完整授予量记账，已计入整机负载的任务用量从预留中抵扣。禁用主机策略 `elastic` 也会保留完整额度。升级前提交的普通任务在满足相同条件时自动生效。运行中的任务仍可增加线程用量，多个任务同时忙起来时由操作系统分配 CPU 时间。
 
-每个任务启动时都要满足完整的主机内存请求，同一轮授予也按全额扣减。普通批任务使用 `--mem` 时，运行满 30 秒、连续两次采样识别到同一进程（PID、启动时间和运行标记一致）且当前 RSS 为正，才按实测 RSS 记账。此后每轮按最新用量重算，采样丢失时恢复预留。任务等待依赖或排队时不占用运行额度，饥饿任务的队列保护维持原规则。`--fixed-mem`、交互式 `reserve/exec`、关闭 `elastic` 和未满足采样条件的任务都保留完整额度。CPU 和内存可独立指定固定预留。旧批任务默认参与，`GPU_TURBO_MEM_MIB` 始终保留原请求值。
+每个任务启动时都要满足完整的主机内存请求，同一轮授予也按全额扣减。普通批任务使用 `--mem` 时，运行满 30 秒、连续两次采样识别到同一进程（PID、启动时间和运行标记一致）且当前 RSS 为正，才允许按 §6.3 借出部分余额。每轮按最新用量重算，采样丢失时恢复预留。等待依赖或排队时不占用运行额度，饥饿任务的队列保护维持原规则。`--fixed-mem`、交互式 `reserve/exec`、关闭 `elastic` 和未满足采样条件的任务都保留完整额度。CPU 和内存可独立指定固定预留。旧批任务默认参与，`GPU_TURBO_MEM_MIB` 始终保留原请求值。
+
+单项申请达到 32 GiB 或 T 的 10% 时，若已有大任务刚获授、正在启动或启动未满 30 秒，后续大任务排队，其他任务仍按剩余额度判断。系统可用内存不超过 `max(floor(T / 10), R)` 时暂停新授予。可用内存低于该值的两倍且 Linux 内存 PSI 的 `full avg10` 达到 5% 时也暂停。内核 `oom_kill` 计数增加后暂停 60 秒，再次增加会重新计时。缺少 PSI 或 OOM 计数器时其余约束仍生效，首次读取历史计数不触发暂停。
 
 RSS 按可归属的进程相加，共享页可能多计，未携带运行标记的子进程或独立的共享内存文件可能漏计。整机 `MemAvailable` 仍反映系统内存压力。GTB 不会强制收回已借出的内存，多个任务在采样间隔内同时增长仍有 OOM 风险。后期才大量分配内存的任务可用 `--fixed-mem`。
 
@@ -316,10 +320,15 @@ GPU_TURBO_MPS=0|1                 # 本次是否走主机的每卡 MPS（§8.5�
 | `cancel` | 按 id / group；queued、held 直接置 cancelled，运行中的写 cancel 文件，orphaned 的按 I4 处理 |
 | `exec` / `release` | 在已授予的 reserve 里新建 run（客户端给 run_id，重复即 duplicate）；释放。exec 与认领到期在事务里争同一个 `granted` 状态，只有一个生效 |
 | `wait` | 长轮询（<= 50 s）：给定任务到达某状态、或游标之后有匹配事件时返回 |
+| `watch` | 一次最多检查 256 个任务状态或会话事件游标，最多等 5 秒。只返回就绪条件的位置，保持既有 `wait` 接口兼容 |
 | `events` | 游标之后的事件，按 session / project 过滤 |
 | `logs` | 按 offset 取一段日志 |
 | `migrate_out` / `migrate_done` | §8.4 |
 | `set_policy` / `shutdown` / `report` | 策略、升级、账本聚合 |
+
+同一控制目录下的等待进程按主机和配置分组，在 `watch/` 发布持锁的临时等待条件。每组同时只有一个进程调用 `watch`。就绪时各等待者按自己的任务或游标读取详情，迁移和退出码仍以节点为准。进程退出会释放文件锁，后续等待者可清理失效条件并接手。没有额外守护进程。
+
+同一控制端同一目标的 SSH 及 rsync 共用文件锁限流，备用别名不增加额度。最多 2 条长轮询、4 条普通读通道和 2 条额外控制通道。写请求和元数据查询也可使用空闲读通道。等锁用时计入 SSH 调用的超时预算。新版本使用单独的复用套接字，升级时旧等待者可按原协议结束。
 
 版本规则：只升不降。`hello` 返回宿主机 pyz 的版本与内容哈希；客户端版本**严格高于**宿主机 → 自动部署（上传后先校验哈希再原子替换）并 `shutdown` 旧 daemon 后重试一次；版本相同而哈希不同 → 不自动部署，只在 `fleet doctor` / `status` 里提示，由显式的 `gtb fleet deploy` 覆盖；内容哈希只覆盖在宿主机上运行的代码（`kernel/`、`node/`、包入口），controller、CLI 文案与包装层的改动不影响它（否则插件缓存副本与仓库检出副本会互相覆盖、反复重启 daemon）；客户端版本低于宿主机且协议号 `v` 不同 → 报错“请升级 gtb”，不覆盖。版本按数字段比较。策略哈希不一致 → 推策略后重试一次。
 

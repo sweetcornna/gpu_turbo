@@ -8,7 +8,8 @@ import time
 from gpu_turbo import kernel
 from gpu_turbo.kernel.lifecycle import profile_key
 from . import daemon, mps, probe, store
-from .common import VERSION, atomic, check, identifier, locked, number, policy, policy_hash, strings
+from .common import (VERSION, WATCH_BATCH, WATCH_SECONDS, atomic, check, identifier, locked,
+                     number, policy, policy_hash, strings)
 
 WRITES = {"submit", "exec", "cancel", "release", "set_policy", "shutdown", "migrate_out", "migrate_done"}
 
@@ -270,6 +271,45 @@ def wait(db, a):
         time.sleep(min(0.1, left))
 
 
+def watch(db, a):
+    """Return matching positions only. Never mix payloads or advance cursors."""
+    checks, timeout = a.get("checks"), a.get("timeout_s", 0)
+    check(number(timeout) and timeout <= WATCH_SECONDS, "invalid watch timeout")
+    check(isinstance(checks, list) and 1 <= len(checks) <= WATCH_BATCH, "invalid watch size")
+    for c in checks:
+        check(isinstance(c, dict), "invalid watch")
+        if "id" in c:
+            identifier(c["id"])
+            check(strings(c.get("states")) and c["states"], "invalid watch states")
+        else:
+            check(string(c.get("session")) and type(c.get("cursor")) is int
+                  and 0 <= c["cursor"] < 2**63, "invalid watch cursor")
+    end = time.monotonic() + timeout
+    last_version = None
+    while True:
+        version = db.execute("PRAGMA data_version").fetchone()[0]
+        if version != last_version:
+            last_version = version
+            ready = []
+            with store.transaction(db):
+                for i, c in enumerate(checks):
+                    if "id" in c:
+                        row = db.execute("SELECT state FROM jobs WHERE id=?", (c["id"],)).fetchone()
+                        # Wake the owner on disappearance so info can resolve
+                        # a redirect or surface the missing job.
+                        if row is None or row[0] in c["states"]:
+                            ready.append(i)
+                    elif db.execute("SELECT 1 FROM events WHERE session=? AND id>? LIMIT 1",
+                                    (c["session"], c["cursor"])).fetchone():
+                        ready.append(i)
+            if ready:
+                return dict(ready=ready)
+        left = end - time.monotonic()
+        if left <= 0:
+            return dict(ready=[])
+        time.sleep(min(0.15, left))
+
+
 def package_hash():
     archive = getattr(__loader__, "archive", None)
     if archive:
@@ -323,6 +363,8 @@ def read_op(db, home, op, a, p):
             return probe.public_snapshot(status)
     if op == "wait":
         return wait(db, a)
+    if op == "watch":
+        return watch(db, a)
     with store.transaction(db):
         if op == "events":
             return event_page(db, a)

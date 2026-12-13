@@ -12,7 +12,7 @@ import sys
 import time
 import traceback
 
-from .controller import api, local, placement
+from .controller import api, local, placement, watch
 from .controller.client import Client, pump_agent
 from .controller.local import Failure, uid
 from .controller.transport import follow_requests, parallel
@@ -350,14 +350,19 @@ def wait_ids(a, client):
                         item["job"] = dict(j, was=original)
                     items.append(item)
                     break
-                api.background_pump(local.cache(), 20)
-                remaining = 20 if end is None else min(20, end - time.monotonic())
-                if remaining <= 0:
-                    return dict(jobs=[x["job"] for x in items], timed_out=True), 124
-                if h is None:
-                    time.sleep(min(1, remaining))
-                else:
-                    client.read(h, "wait", id=j["id"], states=states + ["moved"], timeout_s=remaining)
+                while True:
+                    api.background_pump(local.cache(), 20)
+                    remaining = 20 if end is None else min(20, end - time.monotonic())
+                    if remaining <= 0:
+                        return dict(jobs=[x["job"] for x in items], timed_out=True), 124
+                    if h is None:
+                        time.sleep(min(1, remaining))
+                        break
+                    # Quiet intervals need only the shared watch, not another
+                    # info RPC per job. Resolve moves and final outcomes normally.
+                    changed = watch.ready(client, h, dict(id=jid, states=states + ["moved"]), remaining)
+                    if changed or j["state"] == "migrating" or (end is not None and time.monotonic() >= end):
+                        break
                 preferred = h
     out = dict(jobs=[x["job"] for x in items])
     if not a.json:

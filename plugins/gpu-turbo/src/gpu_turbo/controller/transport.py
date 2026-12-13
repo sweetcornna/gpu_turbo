@@ -12,7 +12,8 @@ import time
 import zipfile
 
 from gpu_turbo import kernel
-from .local import Failure
+from gpu_turbo.node.common import acquire
+from .local import Failure, digest, paths
 
 _deadline = ContextVar("ssh_deadline", default=None)
 
@@ -29,8 +30,14 @@ def follow_requests(enabled=True):
 
 
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "ControlMaster=auto",
-       "-o", "ControlPath=~/.ssh/gt-%C", "-o", "ControlPersist=60", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2"]
+       "-o", "ControlPath=~/.ssh/gt2-%C", "-o", "ControlPersist=60", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2"]
 NODE = 'python3 "$HOME/.local/share/gpu-turbo/gpu_turbo.pyz" node '
+
+# Keep two channels available for writes and their metadata lookups even
+# with saturated read slots. Long polls never compete with normal queries.
+POLL = (0, 1)
+READ = (2, 3, 4, 5)
+CONTROL = (6, 7) + READ
 
 
 class Unreachable(Failure):
@@ -41,6 +48,29 @@ class RPCError(Failure):
     def __init__(self, error):
         super().__init__(error["message"])
         self.kind = error["code"]
+
+
+@contextmanager
+def channel(target, slots, timeout):
+    root = paths()[1] / "ssh" / digest(target)
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    end = time.monotonic() + timeout
+    if _deadline.get() is not None:
+        end = min(end, _deadline.get())
+    while True:
+        for slot in slots:
+            lock = acquire(root / str(slot))
+            if lock is not None:
+                with lock:
+                    left = end - time.monotonic()
+                    if left <= 0:
+                        raise Unreachable(target + ": ssh channel timeout")
+                    yield left
+                return
+        left = end - time.monotonic()
+        if left <= 0:
+            raise Unreachable(target + ": ssh channel timeout")
+        time.sleep(min(left, 0.05))
 
 
 @lru_cache(maxsize=1)
@@ -66,19 +96,25 @@ class Transport:
     def __init__(self, config):
         self.config = config
 
-    def shell(self, host, command, data=b"", timeout=65):
+    def connection(self, host):
+        # Alternate routes to a host share one budget. Separate controllers
+        # with different lock directories must not share a control socket.
+        target = self.config["hosts"][host]["ssh"][0]
+        key = digest([str(paths()[1]), target])[:10]
+        args = [a.replace("gt2-%C", "gt2-" + key + "-%C") for a in SSH]
+        return target, args
+
+    def shell(self, host, command, data=b"", timeout=65, slots=READ):
         errors = []
+        target, ssh = self.connection(host)
         for alias in self.config["hosts"][host]["ssh"]:
             next_call = _next_follow_ssh.get()
             if next_call is not None:
                 time.sleep(max(0, next_call - time.monotonic()))
                 _next_follow_ssh.set(time.monotonic() + 1)
-            if _deadline.get() is not None:
-                timeout = min(timeout, _deadline.get() - time.monotonic())
-                if timeout <= 0:
-                    raise Unreachable(host + ": ssh timeout")
             try:
-                r = subprocess.run(SSH + [alias, command], input=data, capture_output=True, timeout=timeout)
+                with channel(target, slots, timeout) as left:
+                    r = subprocess.run(ssh + [alias, command], input=data, capture_output=True, timeout=left)
             except subprocess.TimeoutExpired:
                 errors.append(alias + ": ssh timeout")
                 continue
@@ -89,8 +125,8 @@ class Transport:
                 break
         raise Unreachable(host + ": " + " / ".join(errors))
 
-    def json(self, host, command, data=b""):
-        raw = self.shell(host, command, data)
+    def json(self, host, command, data=b"", **options):
+        raw = self.shell(host, command, data, **options)
         for line in reversed(raw.splitlines()):
             try:
                 return json.loads(line)
@@ -100,10 +136,12 @@ class Transport:
 
     def remote(self, host, op, *args, data=b""):
         script = Path(__file__).with_name("remote.py").read_text()
-        return self.json(host, shlex.join(["python3", "-c", script, op, *args]), data)
+        return self.json(host, shlex.join(["python3", "-c", script, op, *args]), data,
+                         slots=CONTROL if op == "meta" else READ)
 
     def rpc(self, host, req):
-        reply = self.json(host, NODE + "rpc", json.dumps(req).encode())
+        slots = POLL if req["op"] in ("watch", "wait") else CONTROL if "req_id" in req else READ
+        reply = self.json(host, NODE + "rpc", json.dumps(req).encode(), slots=slots)
         if not isinstance(reply, dict) or type(reply.get("ok")) is not bool:
             raise Unreachable(host + ": invalid RPC response")
         if not reply["ok"]:
@@ -121,12 +159,14 @@ class Transport:
         self.shell(host, NODE + "ensure")
 
     def sync(self, host, root, variant, excludes):
-        args = ["rsync", "-az", "-e", shlex.join(SSH)]
+        target, ssh = self.connection(host)
+        args = ["rsync", "-az", "-e", shlex.join(ssh)]
         for pattern in excludes:
             args.extend(["--exclude", pattern])
         for alias in self.config["hosts"][host]["ssh"]:
-            r = subprocess.run(args + ["--", str(root) + "/", alias + ":" + shlex.quote(variant["cwd"]) + "/"],
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            with channel(target, READ[:2], 65):
+                r = subprocess.run(args + ["--", str(root) + "/", alias + ":" + shlex.quote(variant["cwd"]) + "/"],
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             if r.returncode == 0:
                 return
             if r.returncode != 255:

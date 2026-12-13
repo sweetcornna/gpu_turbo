@@ -1,5 +1,7 @@
 import json
 import os
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -7,6 +9,29 @@ from gpu_turbo.node import probe
 
 
 HZ = os.sysconf("SC_CLK_TCK")
+
+
+class MemoryHealthTests(unittest.TestCase):
+    def test_optional_counters_and_repeated_oom_extend_hold(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(probe, "PROC", Path(tmp)):
+            current = {}
+            probe.memory_health(current, {}, 1)
+            self.assertEqual(current, {})
+            vm = Path(tmp) / "vmstat"
+            vm.write_text("oom_kill 29\n")
+            psi = Path(tmp) / "pressure/memory"
+            psi.parent.mkdir()
+            psi.write_text("some avg10=27.2 avg60=15\nfull avg10=6.5 avg60=5\n")
+            probe.memory_health(current, {}, 10)
+            self.assertEqual(current, dict(oom_kills=29, psi_full_avg10=6.5))
+            psi.write_text("full avg10=bad\n")
+            for clock, kills, until in [(11, 30, 71), (20, 30, 71), (60, 31, 120),
+                                        (119, 31, 120), (120, 31, None), (121, 0, None)]:
+                vm.write_text("oom_kill %d\n" % kills)
+                old, current = current, {}
+                probe.memory_health(current, old, clock)
+                self.assertEqual(current.get("oom_until"), until)
+                self.assertNotIn("psi_full_avg10", current)
 
 
 def proc(seconds, waited=0, start="11", nonce="run"):

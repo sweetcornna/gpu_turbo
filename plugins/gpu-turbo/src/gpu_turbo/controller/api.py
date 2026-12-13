@@ -6,7 +6,7 @@ import subprocess
 import time
 
 from gpu_turbo.node.store import LIVE_STATES
-from . import local, placement
+from . import local, placement, watch
 from .client import Client
 from .transport import parallel
 
@@ -278,9 +278,12 @@ def wait_actionable(session, project, timeout_s):
                 remaining = min(50, end - time.monotonic())
                 if remaining <= 0:
                     return
-                reply = client.read(host, "wait", cursor=cursor, session=session, timeout_s=remaining)
+                ready = watch.ready(client, host, dict(cursor=cursor, session=session), remaining, stopped)
                 if stopped.is_set():
                     return
+                if not ready:
+                    continue
+                reply = client.read(host, "events", cursor=cursor, session=session)
                 events = reply["events"]
                 if events:
                     cursor = events[-1]["id"]

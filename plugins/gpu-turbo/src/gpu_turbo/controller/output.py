@@ -105,6 +105,10 @@ def status(hosts):
         if "elastic_unused_mib" in mem:
             ram += " (unused: %d MiB reserved, %d MiB released)" % (
                 mem["reserved_unused_mib"], mem["elastic_unused_mib"])
+        if "committed_mib" in mem:
+            ram += "  commitments %.1f/%.1f GiB" % (mem["committed_mib"] / 1024, mem["commit_limit_mib"] / 1024)
+        if mem.get("pause_reason"):
+            ram += "  paused: " + mem["pause_reason"]
         lines.append("%s%s  CPU %.1f/%d schedulable%s  %s" % (
             h, "" if s["deployed"] else " [not deployed]", cpu["free"], cpu["ncores"], detail, ram))
         if "warning" in s:

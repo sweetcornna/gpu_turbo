@@ -69,6 +69,15 @@ class Hosts:
         if op == "status":
             return dict(sim.snapshot(), jobs=deepcopy(list(sim.jobs.values())), policy=sim.policy,
                         profiles=sim.profiles, last_grant_at=sim.last, ts=sim.now, host=h)
+        if op == "watch":
+            ready = []
+            for i, c in enumerate(args["checks"]):
+                if "id" in c:
+                    if c["id"] not in sim.jobs or sim.jobs[c["id"]]["state"] in c["states"]:
+                        ready.append(i)
+                elif any(e["id"] > c["cursor"] and e["session"] == c["session"] for e in self.events[h]):
+                    ready.append(i)
+            return dict(ready=ready)
         if op == "events" or op == "wait" and "cursor" in args:
             return dict(events=[e for e in self.events[h] if e["id"] > args["cursor"] and
                                 all(e[k] == args[k] for k in ("session", "project") if k in args)][:args.get("limit", 100)])

@@ -2,6 +2,7 @@ from collections import defaultdict
 import time
 
 from gpu_turbo import kernel
+from gpu_turbo.kernel.accounting import memory_floor
 from gpu_turbo.node.rpc import normalize
 from . import local
 from .local import Failure
@@ -14,7 +15,8 @@ def simulation(spec, snap, now):
 def weight(job, snap):
     r, p = job["res"], snap["policy"]
     cpus = snap["cpu"]["ncores"] - p["cpu_reserve"]
-    mem = snap["mem"]["total_mib"] - p["mem_reserve_mib"]
+    total = snap["mem"]["total_mib"]
+    mem = total - memory_floor(total, p)
     requested = r["cpus"]
     if r["gpus"][0] and requested is None:
         host_slots = float("inf")

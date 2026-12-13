@@ -301,7 +301,8 @@ class KernelTests(unittest.TestCase):
         cpu = cpu_sample(dict(ticks=0, idle=0), dict(ticks=80, idle=60, ncores=8), 2, 0.5)
         snap = account_host(cpu, dict(total_mib=16000, available_mib=10000), [earlier],
                             dict(POLICY, cpu_reserve=1, mem_reserve_mib=1000))
-        self.assertEqual((snap["cpu"]["free"], snap["mem"]["free_mib"]), (2.5, 7000))
+        # 10,000 available - 1,600 (10% floor) - 2,000 still reserved.
+        self.assertEqual((snap["cpu"]["free"], snap["mem"]["free_mib"]), (2.5, 6400))
         jobs = [earlier, job("a", gpus=(0, 0), cpus=2, mem_mib=4000),
                 job("b", gpus=(0, 0), cpus=1), job("c", gpus=(0, 0), cpus=0, mem_mib=4000)]
         result = schedule(dict(jobs=jobs, profiles={}, last_grant_at={}), dict(snap, gpus=[]), POLICY, 0)

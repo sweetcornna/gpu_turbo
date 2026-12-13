@@ -75,6 +75,28 @@ def waited_ticks(fields):
     return int(fields[13]) + int(fields[14])
 
 
+def memory_health(mem, previous, now):
+    # These counters are optional on older kernels and in containers.
+    try:
+        with (PROC / "vmstat").open() as f:
+            kills = next(int(s.split()[1]) for s in f if s.startswith("oom_kill "))
+        mem["oom_kills"] = kills
+        if kills > previous.get("oom_kills", kills):
+            mem["oom_until"] = now + 60
+    except (OSError, StopIteration, IndexError, ValueError):
+        pass
+    if previous.get("oom_until", 0) > now:
+        mem["oom_until"] = max(previous["oom_until"], mem.get("oom_until", 0))
+    try:
+        with (PROC / "pressure/memory").open() as f:
+            full = next(s for s in f if s.startswith("full "))
+        value = float(next(v[6:] for v in full.split() if v.startswith("avg10=")))
+        if 0 <= value <= 100:
+            mem["psi_full_avg10"] = value
+    except (OSError, StopIteration, ValueError):
+        pass
+
+
 def supervisor_counters(supervisors):
     # The subreaper can inherit orphaned workers. Its own CPU, RSS and PID
     # must stay out of the marked processes used for tracking and signalling.
@@ -205,11 +227,12 @@ def measure(p, previous, runs, excluded, mps_root=None, supervisors=None):
                     a["util"] = c["util"]
         failures.extend("unhealthy GPU %s" % c["index"] for c in cards if not c["healthy"])
         no_gpus = gpu is not None and not gpu.strip() and not cards
-    mem = kernel.parse_meminfo((PROC / "meminfo").read_text())
     with (PROC / "stat").open() as counters:
         stat = kernel.parse_stat(counters.readline(), os.cpu_count())
     reaped = supervisor_counters(supervisors or {})
     procs = processes({r["nonce"] for r in runs}, {a["pid"] for c in cards for a in c["apps"]}, excluded)
+    mem = kernel.parse_meminfo((PROC / "meminfo").read_text())
+    memory_health(mem, previous.get("mem", {}), time.time())
     now = time.monotonic()
     if previous:
         cpu = kernel.cpu_sample(previous["stat"], stat, previous["cpu"]["busy_ema"], 0.5)

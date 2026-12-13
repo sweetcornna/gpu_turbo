@@ -544,6 +544,34 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(stored["res"]["mem_mib"], 256)
         self.assertTrue(store.jobs(self.db, "WHERE id='waiting'")[0]["res"]["fixed_mem"])
 
+    def test_large_memory_start_guard_survives_new_tick_then_expires(self):
+        # A very high MemAvailable and tiny RSS must not immediately reopen
+        # capacity for a second large start on the next accounting pass.
+        specs = [self.spec(j, cpu=True) for j in ("first", "second", "tiny")]
+        for s, size in zip(specs, [43008, 43008, 256]):
+            s["res"].update(cpus=1, mem_mib=size)
+        p = policy(self.home, self.settings)
+        rpc.submit(self.db, specs, p, time.time())
+        raw = probe.measure(p, {}, [], set())
+        raw.update(cpu=dict(ncores=64, busy=1, busy_ema=1), mem=dict(total_mib=386582, available_mib=300000))
+        with patch.object(probe, "measure", return_value=raw):
+            daemon.tick(self.db, self.home)
+        self.assertEqual([self.state(s["id"]) for s in specs], ["starting", "queued", "starting"])
+        rows = self.db.execute("SELECT job_id,nonce FROM runs").fetchall()
+        for j in store.jobs(self.db, "WHERE state='starting'"):
+            j.update(state="running")
+            store.save(self.db, j)
+        for row in rows:
+            raw["usage"][row["nonce"]] = dict(observed_cpus=0, observed_rss_mib=1)
+        start = time.time()
+        self.db.execute("UPDATE runs SET state='running', started_at=?", (start,))
+        with patch.object(probe, "measure", return_value=raw), patch.object(
+                daemon, "observe_run", return_value=(start, None, None)):
+            for age, state in [(5, "queued"), (30, "starting")]:
+                raw["ts"] = start + age
+                daemon.tick(self.db, self.home)
+                self.assertEqual(self.state("second"), state)
+
     def test_fixed_memory_rpc_validation(self):
         p = policy(self.home, self.settings)
         spec = self.spec("test", cpu=True)

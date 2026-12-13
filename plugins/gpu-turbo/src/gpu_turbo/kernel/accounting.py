@@ -6,6 +6,11 @@ from .lifecycle import restore_whole, update_lease
 
 ACTIVE = {"starting", "running", "orphaned", "granted"}
 HOST_WARMUP_S = 30
+LARGE_JOB_MIB = 32 * 1024
+
+
+def memory_floor(total, policy):
+    return max(policy["mem_reserve_mib"], total // 10)
 
 
 def classify(card, policy):
@@ -92,11 +97,19 @@ def reconcile_card(card, starts, profiles, policy, now, was_overcommitted):
 def account_host(cpu, mem, jobs, policy, sampled_at=None):
     reserved_unused = elastic_unused = 0
     reserved_mem = elastic_mem = observed_mem = 0
+    total = mem.get("total_mib")
+    large = min(LARGE_JOB_MIB, math.ceil(total / 10)) if total else LARGE_JOB_MIB
+    warming = False
     for j in jobs:
         if j["state"] not in ACTIVE:
             continue
         res = j["res"]
         start = j.get("started_at")
+        if res["mem_mib"] >= large:
+            since = start if start is not None else j.get("granted_at")
+            if (j["state"] == "starting" or (since is not None and sampled_at is not None
+                                             and sampled_at - since < HOST_WARMUP_S)):
+                warming = True
         # The probe emits observed_cpus (including 0) only for a process with
         # matching PID, start time and run nonce in two consecutive samples.
         elastic = (policy.get("elastic", True) and j["state"] == "running" and j["kind"] == "batch"
@@ -121,14 +134,39 @@ def account_host(cpu, mem, jobs, policy, sampled_at=None):
     busy = max(cpu["busy_ema"], cpu.get("busy", cpu["busy_ema"]))
     cpu_out = dict(cpu, free=cpu["ncores"] - policy["cpu_reserve"] - busy - reserved_unused,
                    reserved_unused=reserved_unused, elastic_unused=elastic_unused)
-    # MemAvailable already reflects resident pages. Only the managed-job
-    # soft limit needs to count RSS explicitly, including any overrun.
-    host_free = mem["available_mib"] - policy["mem_reserve_mib"] - reserved_mem
+    # A loan is not revocable. Budget for all jobs growing to their requests
+    # together, even when MemAvailable is high or several jobs overrun.
+    committed = observed_mem + reserved_mem + elastic_mem
+    available = mem["available_mib"]
+    guard = policy["mem_reserve_mib"]
+    extra = {}
+    if total is not None:
+        floor = memory_floor(total, policy)
+        # Keep at least half the 10% margin even if every loan is consumed.
+        # The explicit system reserve is never lent out.
+        loan = min(elastic_mem, total // 20)
+        reserved_mem += elastic_mem - loan
+        elastic_mem = loan
+        guard = max(floor, policy["mem_reserve_mib"] + loan)
+        extra.update(committed_mib=committed, commit_limit_mib=total - floor,
+                     headroom_mib=guard, large_job_mib=large, large_starting=warming)
+        if sampled_at is not None and mem.get("oom_until", 0) > sampled_at:
+            extra["pause_reason"] = "recent system OOM"
+        elif available <= floor:
+            extra["pause_reason"] = "low available memory"
+        elif available < 2 * floor and mem.get("psi_full_avg10", 0) >= 5:
+            extra["pause_reason"] = "memory pressure"
+    # RSS is already reflected in MemAvailable. Never subtract it twice.
+    host_free = available - guard - reserved_mem
+    if total is not None:
+        host_free = min(host_free, extra["commit_limit_mib"] - committed)
+        if extra.get("pause_reason"):
+            host_free = min(host_free, 0)
     managed_mem = observed_mem + reserved_mem
     limit = policy.get("mem_limit_mib")
     free_mib = host_free if limit is None else min(host_free, limit - managed_mem)
     mem_out = dict(mem, free_mib=free_mib, managed_mib=managed_mem,
-                   reserved_unused_mib=reserved_mem, elastic_unused_mib=elastic_mem)
+                   reserved_unused_mib=reserved_mem, elastic_unused_mib=elastic_mem, **extra)
     if limit is not None:
         mem_out["limit_mib"] = limit
         mem_out["limit_free_mib"] = limit - managed_mem

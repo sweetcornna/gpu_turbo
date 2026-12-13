@@ -63,8 +63,8 @@ class FollowAndWait(ControllerFixture):
         def receive(host, request):
             if request["op"] == "events":
                 first_scan.set()
-            if request["op"] == "wait":
-                polls.append(request["args"]["cursor"])
+            if request["op"] == "watch":
+                polls.append(request["args"]["checks"][0]["cursor"])
                 if len(polls) == 1:
                     self.t.emit(host, jid, "job.started")
                 elif len(polls) == 2:
@@ -72,7 +72,7 @@ class FollowAndWait(ControllerFixture):
                     self.assertTrue(first_scan.wait(2))
                     offset[0] = 30
                     self.assertTrue(second_tick.wait(2))
-                    return dict(events=[], timed_out=True)
+                    return dict(ready=[])
                 else:
                     listening.set()
             return rpc(host, request)
@@ -128,7 +128,7 @@ class FollowAndWait(ControllerFixture):
         self.assertTrue(api.has_active_jobs("s"))
         rpc = self.t.rpc
         def finish(h, req):
-            if req["op"] == "wait":
+            if req["op"] == "watch":
                 self.assertEqual(h, "a")
                 self.t.sims[h].jobs.pop(j["id"])
                 self.t.emit(h, j["id"], "job.finished", state="succeeded")

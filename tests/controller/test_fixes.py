@@ -153,7 +153,7 @@ class ControllerFixes(ControllerFixture):
         seen = []
         rpc = self.t.rpc
         def end_job(h, req):
-            if req["op"] == "wait":
+            if req["op"] == "watch":
                 seen.append((h, req["args"]["timeout_s"]))
                 self.t.emit(h, "j-done", "job.finished", state="failed")
             return rpc(h, req)
