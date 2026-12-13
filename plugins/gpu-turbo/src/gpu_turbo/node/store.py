@@ -197,7 +197,7 @@ def launch_spec(home, j, r, p, allocation):
     env.update({"GPU_TURBO_" + k: "" if v is None else str(v) for k, v in values.items()})
     if use_mps:
         # The hard VRAM cap follows an explicit --vram only: an undeclared job's estimate may be too small.
-        limit = p["mps_mem_limit"] and j["res"]["vram_mib"] is not None
+        limit = p["mps_mem_limit"] and bool(j["res"]["vram_mib"])
         env.update(mps.client_env(home, p, allocation[0], limit))
     for k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
         env.setdefault(k, str(cpus))

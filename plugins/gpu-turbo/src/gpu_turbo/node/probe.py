@@ -203,11 +203,9 @@ def measure(p, previous, runs, excluded, mps_root=None, supervisors=None):
         for c in cards:
             c["mps"] = False
         failures.extend("unhealthy NPU %s" % c["index"] for c in cards if not c["healthy"])
-        empty = (info_m is not None and info1 is not None and info2 is not None
-                 and kernel.probe.npu_empty(info_m, info1, info2))
-        if info_m is not None and info1 is not None and info2 is not None and not cards and not empty:
+        if not cards and not failures and not kernel.probe.npu_empty(info_m, info1, info2):
             failures.append("invalid npu-smi output")
-        no_gpus = empty and not cards and not failures
+        no_gpus = not cards and not failures
     else:
         first = query(APPS, FORMAT)
         gpu = query(GPU, FORMAT)

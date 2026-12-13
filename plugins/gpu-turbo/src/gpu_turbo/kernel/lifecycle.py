@@ -23,7 +23,8 @@ def profile_key(job):
 
 
 def request_mib(job, profiles):
-    declared = job["res"]["vram_mib"]
+    # A zero estimate (also in older queues) must not create free GPU leases.
+    declared = job["res"]["vram_mib"] or None
     if declared is not None or job["res"]["exclusive"]:
         return declared
     peaks = profiles.get(profile_key(job), {}).get("peaks", [])

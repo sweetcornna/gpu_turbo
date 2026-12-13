@@ -147,7 +147,7 @@ SQLite 表：`meta`、`requests`（req_id 去重，保留 24 h）、`jobs`、`ru
 4. `nvidia-smi pmon -c 1 -s u`（每进程 GPU 利用率；取不到的记为未知）
 5. `/proc/meminfo`、`/proc/stat`、相关 pid 的 `/proc/<pid>/environ` 与 `/proc/<pid>/stat`
 
-每条命令超时 10 s。某一行解析不了（`[N/A]`、掉卡报错）→ 只把那张卡标为不可授予。整条 GPU 查询失败 → 本轮不做 GPU 授予，已有 lease 原样保留；CPU 任务、认领到期、任务收尾照常进行。
+每条命令默认超时 10 秒。设备编号或 UUID 冲突、显存读数超出容量、利用率越界、行损坏时，本轮暂停向涉事卡授予任务。整条 GPU 查询失败时保留已有 lease，暂停新的 GPU 授予。CPU 任务、认领到期和任务收尾照常进行。
 
 ### 6.2 归因
 
@@ -171,6 +171,8 @@ SQLite 表：`meta`、`requests`（req_id 去重，保留 24 h）、`jobs`、`ru
 - `free_mib` 取 `MemAvailable − headroom_mib − reserved_unused_mib`、`commit_limit_mib − committed_mib` 和可选的 `mem_limit_mib − managed_mib` 三者的最小值。RSS 已反映在 MemAvailable 中。可排量不为正时停止授予，包括零内存申请，已有任务继续运行。这个上限约束授予时的承诺，进程仍可能超出申请。
 
 ### 6.4 一个任务要多少显存
+
+普通任务显式填 `--vram 0` 时按未声明估值处理，已有队列沿用同一规则。`--fixed-vram` 要求正数。
 
 | 情形 | 需要 | 预留 | 之后 |
 |---|---|---|---|

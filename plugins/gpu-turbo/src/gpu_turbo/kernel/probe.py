@@ -83,15 +83,26 @@ def parse_gpus(apps1, gpu, apps2, pmon, previous=()):
         valid_uuid = _valid_uuid(uuid)
         name = fields[2] if len(fields) > 2 else None
         numbers = list(map(_number, fields[3:])) if len(fields) == 7 else [None] * 4
-        healthy = (valid_index and valid_uuid and name not in (None, "", "[N/A]", "[Not Supported]")
-                   and "�" not in line and None not in numbers)
+        total, used, free, util = numbers
+        healthy = (valid_index and index not in cards and valid_uuid and name not in _BAD_NAMES
+                   and "�" not in line and None not in numbers and total > 0
+                   and used + free <= total and util <= 100)
         if not valid_uuid:
             uuid = by_index[index]["uuid"] if index in by_index else None
-        total, used, free, util = numbers
         cards[index] = dict(index=index, uuid=uuid, name=name,
-                            total_mib=total, used_mib=used, free_mib=free, util=util,
+                            total_mib=total or None, used_mib=used, free_mib=free, util=util,
                             healthy=healthy and uuid not in bad and apps1 is not None and apps2 is not None)
-    seen = {c["uuid"] for c in cards.values()}
+    return _complete_cards(cards, by_index, by_uuid, first, second, utils)
+
+
+def _complete_cards(cards, by_index, by_uuid, first, second, utils):
+    """Preserve missing leases and join paired process samples for both backends."""
+    seen = {}
+    for card in cards.values():
+        uuid = card["uuid"]
+        if uuid in seen:
+            seen[uuid]["healthy"] = card["healthy"] = False
+        seen[uuid] = card
     for index, old in by_index.items():
         if index not in cards and old["uuid"] not in seen:
             cards[index] = dict(index=index, uuid=old["uuid"], name=old["name"], total_mib=old["total_mib"],
@@ -99,15 +110,15 @@ def parse_gpus(apps1, gpu, apps2, pmon, previous=()):
         elif index in cards and cards[index]["uuid"] == old["uuid"] and cards[index]["total_mib"] is None:
             cards[index]["total_mib"] = old["total_mib"]
 
-    # 单边出现的 PID 仍要展示，但不能用它抵扣 lease 预留。
-    per_gpu = {}
+    # A process seen on just one side of a sample cannot offset a reservation.
+    apps = {}
     for key in sorted(first.keys() | second.keys()):
         uuid, pid = key
-        per_gpu.setdefault(uuid, []).append((pid, min(first.get(key, 0), second.get(key, 0))))
+        apps.setdefault(uuid, []).append((pid, min(first.get(key, 0), second.get(key, 0))))
     for index, card in cards.items():
         card["drain_job"] = by_uuid.get(card["uuid"], {}).get("drain_job")
         card["apps"] = [dict(pid=pid, used_mib=used, util=utils.get((index, pid)))
-                        for pid, used in per_gpu.get(card["uuid"], ())]
+                        for pid, used in apps.get(card["uuid"], ())]
     return [cards[i] for i in sorted(cards)]
 
 
@@ -146,12 +157,8 @@ def _parse_npu_map(text):
         npu_id = _number(tokens[0])
         chip_id = _number(tokens[1])
         logic_id = _number(tokens[2])
-        if has_phy and len(tokens) >= 5:
-            name = " ".join(tokens[4:]).strip()
-        elif not has_phy and len(tokens) >= 5 and tokens[3].isascii() and tokens[3].isdecimal():
-            name = " ".join(tokens[4:]).strip()
-        else:
-            name = " ".join(tokens[3:]).strip()
+        phy_column = len(tokens) >= 5 and (has_phy or _number(tokens[3]) is not None)
+        name = " ".join(tokens[4:] if phy_column else tokens[3:])
         if tokens[2] == "-" and name.lower() in ("mcu", "nic", "switch"):
             continue
         if logic_id is None:
@@ -393,32 +400,15 @@ def parse_npus(info_m, info1, info2, previous=()):
                             total_mib=total, used_mib=used, free_mib=free, util=util,
                             healthy=healthy)
 
-    seen = {c["uuid"] for c in cards.values()}
-    for index, old in by_index.items():
-        if index not in cards and old["uuid"] not in seen:
-            cards[index] = dict(index=index, uuid=old["uuid"], name=old["name"], total_mib=old["total_mib"],
-                                used_mib=None, free_mib=None, util=None, healthy=False)
-        elif index in cards and cards[index]["uuid"] == old["uuid"] and cards[index]["total_mib"] is None:
-            cards[index]["total_mib"] = old["total_mib"]
+    def processes(samples):
+        result = {}
+        for (npu_id, chip_id, pid), mem in samples.items():
+            uuid = chip_to_uuid.get((npu_id, chip_id))
+            if uuid is not None:
+                result[uuid, pid] = result.get((uuid, pid), 0) + mem
+        return result
 
-    first, second = {}, {}
-    for (npu_id, chip_id, pid), mem in apps1.items():
-        u = chip_to_uuid.get((npu_id, chip_id))
-        if u is not None:
-            first[u, pid] = first.get((u, pid), 0) + mem
-    for (npu_id, chip_id, pid), mem in apps2.items():
-        u = chip_to_uuid.get((npu_id, chip_id))
-        if u is not None:
-            second[u, pid] = second.get((u, pid), 0) + mem
-    per_npu = {}
-    for key in sorted(first.keys() | second.keys()):
-        u, pid = key
-        per_npu.setdefault(u, []).append((pid, min(first.get(key, 0), second.get(key, 0))))
-    for card in cards.values():
-        card["drain_job"] = by_uuid.get(card["uuid"], {}).get("drain_job")
-        card["apps"] = [dict(pid=pid, used_mib=used, util=None)
-                        for pid, used in per_npu.get(card["uuid"], ())]
-    return [cards[i] for i in sorted(cards)]
+    return _complete_cards(cards, by_index, by_uuid, processes(apps1), processes(apps2), {})
 
 
 def parse_meminfo(text):

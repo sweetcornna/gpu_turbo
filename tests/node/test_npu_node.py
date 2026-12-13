@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from gpu_turbo.controller import local, output, remote, transport
 from gpu_turbo.controller.client import Client
-from gpu_turbo.node import common, daemon, mps, probe, store
+from gpu_turbo.node import daemon, mps, probe, store
 from gpu_turbo.node.common import DEFAULTS, HASH_OPTIONAL, VERSION, detect_backend, home_dir, policy, policy_hash, service_env
 from tests.hooks.test_agent_hooks import FakeApi, fixture, run as run_hook, with_command
 from tests.kernel.test_npu_probe import (

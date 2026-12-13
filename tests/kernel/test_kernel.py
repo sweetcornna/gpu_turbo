@@ -48,6 +48,31 @@ class KernelTests(unittest.TestCase):
             self.assertEqual(cpu["ncores"], int(count))
             self.assertGreater(cpu["ticks"], cpu["idle"])
 
+    def test_conflicting_devices_and_impossible_readings_close_only_affected_cards(self):
+        first = "0, GPU-a, A, 16384, 0, 16192, 0"
+        other = "2, GPU-c, C, 16384, 0, 16192, 0"
+        for bad in [first + "\n" + first.replace("0, GPU-a", "1, GPU-a"),
+                    first + "\n" + first.replace("GPU-a", "GPU-b"),
+                    first.replace("16192", "99999"), first.replace("16384", "0"),
+                    first.replace(", 0, 16192", ", 512, 16192"), first[:-1] + "101"]:
+            raw = parse_gpus("", bad + "\n" + other, "", "")
+            cards = account_gpus(raw, [], {}, {}, POLICY)
+            self.assertEqual([c["index"] for c in cards if c["healthy"]], [2])
+            self.assertEqual([c["index"] for c in candidates(job("ok"), cards, {}, POLICY, 0)], [2])
+        recovered, = parse_gpus("", first, "", "")
+        self.assertTrue(recovered["healthy"])
+
+    def test_zero_vram_uses_estimation_instead_of_free_leases(self):
+        sim = Simulator()
+        for i in range(16):
+            sim.submit(job(str(i), vram=0, profile="shared"))
+        first, = sim.step(0)["grants"]
+        self.assertGreater(first["leases"][0]["reserved_mib"], 0)
+        sim = Simulator()
+        sim.profiles["known"] = {"peaks": [1000]}
+        sim.submit(job("known", vram=0, profile="known"))
+        self.assertEqual(sim.step(0)["grants"][0]["leases"][0]["reserved_mib"], 1662)
+
     def test_a2_damaged_rows_and_attribution(self):
         rows = ["0, GPU-a, X, 24000, 1120, 22400, 10", "1, GPU-b, X, 24000, 0, 23800, 0"]
         apps1 = "GPU-a, 7, 1000\nGPU-a, 8, 100\nGPU-a, 9, 50"
