@@ -225,7 +225,7 @@ class Controller(ControllerFixture):
 
     def test_c4_capacity_and_ack(self):
         self.profile({"a": {"cwd": "/a"}})
-        r = self.call("submit", "-H", "b", "--cwd", "/b", "--vram", "19G", "--array", "1-3", "--", "true")
+        self.call("submit", "-H", "b", "--cwd", "/b", "--vram", "19G", "--array", "1-3", "--", "true")
         self.t.sims["b"].step(int(time.time()) + 1)
         self.pump()
         cap = api.capacity("p")

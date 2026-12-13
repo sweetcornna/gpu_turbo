@@ -1,5 +1,5 @@
 from .accounting import ACTIVE, classify
-from .capacity import drained_mib, retry_ceiling
+from .capacity import MemoryBudget, drained_mib, retry_ceiling
 from .lifecycle import elastic_vram, profile_key, request_mib
 
 
@@ -150,13 +150,8 @@ def schedule(state, snapshot, policy, now, inspect_job=None):
         if job.get("pending_oom_cap") and cap is not None:
             retry_caps[jid] = min(job["res"]["vram_mib"], cap)
             waiting[jid] = dict(job, res=dict(job["res"], vram_mib=retry_caps[jid]))
-    free_cpus, free_mem = snapshot["cpu"]["free"], snapshot["mem"]["free_mib"]
-    limit_free = snapshot["mem"].get("limit_free_mib")
-    limit_mib = snapshot["mem"].get("limit_mib")
-    mem = snapshot["mem"]
-    grant_room = free_mem
-    large = mem.get("large_job_mib")
-    warming = mem.get("large_starting", False)
+    free_cpus = snapshot["cpu"]["free"]
+    memory = MemoryBudget(snapshot["mem"])
     ncores = snapshot["cpu"]["ncores"]
     shares = _shares(jobs, cards.values(), ncores)
     queue = {jid: dict(starving=False, skipped_since=j["skipped_since"], blocked_reason=None)
@@ -225,35 +220,19 @@ def schedule(state, snapshot, policy, now, inspect_job=None):
         soft = minimum > 0 and (res["cpus"] is None or job.get("default_cpus", False))
         if soft and cpus is not None:
             cpus = max(1, min(cpus, int(free_cpus)))
-        reason = None
         need = request_mib(job, profiles) if minimum else None
         shape = (minimum, res["exclusive"], need)
         if set(job["tags"]).difference(policy["tags"]):
             reason = "host lacks required tags"
         elif (not soft or protecting_cpu) and cpus is not None and cpus > free_cpus:
             reason = "need {:.1f} CPUs; {:.1f} free".format(cpus, free_cpus)
-        elif mem.get("pause_reason"):
-            reason = "RAM grants paused: " + mem["pause_reason"]
-        elif limit_free is not None and (limit_free <= 0 or res["mem_mib"] > limit_free):
-            used_mib = limit_mib - limit_free
-            if limit_free <= 0:
-                reason = "RAM soft limit {:.1f}G reached (jobs using {:.1f}G)".format(
-                    limit_mib / 1024, used_mib / 1024)
-            else:
-                reason = "need {:.1f} MiB RAM; {:.1f} free under {:.1f}G soft limit (jobs using {:.1f}G)".format(
-                    res["mem_mib"], limit_free, limit_mib / 1024, used_mib / 1024)
-        elif res["mem_mib"] > free_mem or ("committed_mib" in mem and grant_room <= 0):
-            reason = "need {:.1f} MiB RAM; {:.1f} free".format(res["mem_mib"], free_mem)
-            if mem.get("committed_mib", 0) >= mem.get("commit_limit_mib", float("inf")):
-                reason += " (RAM commitments at capacity)"
-        elif warming and large is not None and res["mem_mib"] >= large:
-            reason = "RAM: another large allocation is starting"
         else:
-            picks = []
-            if minimum:
-                # 即使整卡任务排在后面，也要为它尽量保留干净卡。
-                pack = jid not in whole_jobs and not res["light"] and whole_blocked()
-                picks = candidates(job, cards.values(), profiles, policy, now, pack=pack)
+            reason = memory.blocked_reason(res["mem_mib"])
+        picks = []
+        if reason is None and minimum:
+            # 即使整卡任务排在后面，也要为它尽量保留干净卡。
+            pack = jid not in whole_jobs and not res["light"] and whole_blocked()
+            picks = candidates(job, cards.values(), profiles, policy, now, pack=pack)
             if len(picks) < minimum:
                 reason = _gpu_reason(job, need, cards.values(), picks, policy, now)
                 bypassed[jid] = shape
@@ -262,9 +241,7 @@ def schedule(state, snapshot, policy, now, inspect_job=None):
             if jid == hungry:
                 protecting_cpu = True
                 free_cpus = max(0, free_cpus - cpus)
-                free_mem = max(0, free_mem - res["mem_mib"])
-                if limit_free is not None:
-                    limit_free = max(0, limit_free - res["mem_mib"])
+                memory.protect(res["mem_mib"])
             continue
 
         del queue[jid]
@@ -274,12 +251,7 @@ def schedule(state, snapshot, policy, now, inspect_job=None):
             grants[jid]["candidates"] = picks
         reserve(job, picks[:minimum], need)
         free_cpus -= cpus
-        free_mem -= res["mem_mib"]
-        grant_room -= res["mem_mib"]
-        if large is not None and res["mem_mib"] >= large:
-            warming = True
-        if limit_free is not None:
-            limit_free -= res["mem_mib"]
+        memory.grant(res["mem_mib"])
         if not minimum:
             shares[project] = shares.get(project, 0) + cpus / ncores
         last[project] = now

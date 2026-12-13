@@ -123,7 +123,7 @@ class JobTableTests(ControllerFixture):
         j = self.call("submit", "-H", "a", "--cpus", "1", "--vram", "6G", "--name", "train", "--", "true")["jobs"][0]
         other = self.call("submit", "-H", "b", "--cpus", "1", "--project", "other", "--", "true")["jobs"][0]
         ended = []
-        for i in range(2):
+        for _ in range(2):
             self.t.now += 10
             q = self.call("submit", "-H", "b", "--cpus", "1", "--", "x")["jobs"][0]
             self.call("cancel", q["id"])
