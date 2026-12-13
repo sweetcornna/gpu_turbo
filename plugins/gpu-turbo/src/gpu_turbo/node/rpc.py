@@ -7,7 +7,7 @@ import time
 
 from gpu_turbo import kernel
 from gpu_turbo.kernel.lifecycle import profile_key
-from . import daemon, mps, probe, store
+from . import daemon, probe, store
 from .common import (LOG_CHUNK, VERSION, WATCH_BATCH, WATCH_SECONDS, atomic, check, identifier, locked,
                      number, policy, policy_hash, strings)
 
@@ -394,10 +394,7 @@ def read_op(db, home, op, a, p):
         raw = store.meta(db, "raw", {})
         fresh_probe = time.time() - raw.get("ts", 0) > 5
         if fresh_probe:
-            runs = db.execute("SELECT run_id,nonce FROM runs WHERE ended_at IS NULL").fetchall()
-            supervisors = {}
-            excluded = probe.service_pids(home, runs, supervisors)
-            raw = probe.measure(p, raw, runs, excluded, mps.root(home, p), supervisors=supervisors)
+            raw, _, _ = probe.sample(db, home, p, raw)
         with store.transaction(db):
             status = probe.snapshot(db, home, store.effective(db, home), raw)
             if fresh_probe:

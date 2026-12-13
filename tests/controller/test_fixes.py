@@ -9,6 +9,17 @@ from tests.controller.test_controller import ControllerFixture
 
 
 class ControllerFixes(ControllerFixture):
+    def test_placement_rejects_oversized_group_request_but_queues_temporary_shortage(self):
+        status = self.client.status
+        def constrained(h):
+            snap = status(h)
+            snap["mem"].update(cgroup_limit_mib=4096, cgroup_free_mib=0, free_mib=0)
+            return snap
+        with patch.object(self.client, "status", side_effect=constrained):
+            self.call("submit", "--mem", "5G", "--", "true", code=126)
+            row, = self.call("submit", "--mem", "4G", "--", "true")["jobs"]
+        self.assertEqual(row["state"], "queued")
+
     def test_capacity_respects_ram_pause_and_unreachable_hosts(self):
         local.project_hosts("p", ["a"])
         snap = self.client.status("a")

@@ -149,6 +149,21 @@ class RuntimeTests(unittest.TestCase):
         atomic(folder / "launch.json", json.loads(r["launch"]))
         return folder
 
+    def test_status_and_tick_apply_the_same_daemon_memory_scope(self):
+        limits = dict(cgroup_limit_mib=1024, cgroup_free_mib=123)
+        with acquire(self.home / "daemon.lock") as lock, patch.object(
+                probe, "cgroup_memory", return_value=limits) as read:
+            lock.write("4001")
+            lock.flush()
+            tick = daemon.tick(self.db, self.home)
+            raw = store.meta(self.db, "raw")
+            store.put(self.db, "raw", dict(raw, ts=0))  # Force a separate RPC probe.
+            fresh = rpc.read_op(self.db, self.home, "status", {}, tick["policy"])
+        self.assertEqual([call.args for call in read.call_args_list], [(4001,), (4001,)])
+        for snap in (tick, fresh):
+            self.assertEqual(snap["mem"]["commit_limit_mib"], 1024)
+            self.assertLessEqual(snap["mem"]["free_mib"], 123)
+
     def test_watch_does_not_wait_for_an_unrelated_write_transaction(self):
         # On an already initialized boot a reader only needs the last committed state.
         def read():

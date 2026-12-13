@@ -12,6 +12,33 @@ HZ = os.sysconf("SC_CLK_TCK")
 
 
 class MemoryHealthTests(unittest.TestCase):
+    def test_cgroup_includes_ancestors_and_respects_the_tightest_live_room(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            node, cg = root / "42", root / "cgroup"
+            parent = cg / "users"
+            leaf = parent / "team"
+            node.mkdir()
+            leaf.mkdir(parents=True)
+            with patch.object(probe, "PROC", root), patch.object(probe, "CGROUP", cg):
+                self.assertEqual(probe.cgroup_memory(42), {})
+                membership = node / "cgroup"
+                membership.write_text("0::/users/team\n")
+                (leaf / "memory.max").write_text("max\n")
+                self.assertEqual(probe.cgroup_memory(42), {})
+                for path, field, cap, current in [(leaf, "high", 375, 180), (parent, "max", 450, 440)]:
+                    (path / ("memory." + field)).write_text(str(cap * 2**30))
+                    (path / "memory.current").write_text(str(current * 2**30 + 1))
+                self.assertEqual(probe.cgroup_memory(42), dict(cgroup_limit_mib=375*1024, cgroup_free_mib=10239))
+                (parent / "memory.current").unlink()
+                (leaf / "memory.current").write_text("unknown")
+                self.assertEqual(probe.cgroup_memory(42), dict(cgroup_limit_mib=375*1024))
+                membership.write_text("2:memory:/users/team\n0::/../cgroup/users/team\n")
+                self.assertEqual(probe.cgroup_memory(42), {})
+                (cg / "memory.max").write_text("0")
+                membership.write_text("0::/\n")
+                self.assertEqual(probe.cgroup_memory(42), dict(cgroup_limit_mib=0))
+
     def test_missing_sample_does_not_drop_the_oom_baseline(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(probe, "PROC", Path(tmp)):
             gap, recovered = {}, {}

@@ -13,6 +13,11 @@ def memory_floor(total, policy):
     return max(policy["mem_reserve_mib"], total // 10)
 
 
+def memory_ceiling(mem, policy):
+    total = mem["total_mib"]
+    return min(total - memory_floor(total, policy), mem.get("cgroup_limit_mib", total))
+
+
 def classify(card, policy):
     leases = card["leases"]
     held = sum(max(0, item["reserved_mib"] - item["observed_mib"]) for item in leases)
@@ -148,7 +153,7 @@ def account_host(cpu, mem, jobs, policy, sampled_at=None):
         reserved_mem += elastic_mem - loan
         elastic_mem = loan
         guard = max(floor, policy["mem_reserve_mib"] + loan)
-        extra.update(committed_mib=committed, commit_limit_mib=total - floor,
+        extra.update(committed_mib=committed, commit_limit_mib=memory_ceiling(mem, policy),
                      headroom_mib=guard, large_job_mib=large, large_starting=warming)
         if sampled_at is not None and mem.get("oom_until", 0) > sampled_at:
             extra["pause_reason"] = "recent system OOM"
@@ -159,7 +164,9 @@ def account_host(cpu, mem, jobs, policy, sampled_at=None):
     # RSS is already reflected in MemAvailable. Never subtract it twice.
     host_free = available - guard - reserved_mem
     if total is not None:
-        host_free = min(host_free, extra["commit_limit_mib"] - committed)
+        # A parent's current usage includes all its descendants. Compare this
+        # headroom directly, without charging the same RSS again.
+        host_free = min(host_free, extra["commit_limit_mib"] - committed, mem.get("cgroup_free_mib", available))
         if extra.get("pause_reason"):
             host_free = min(host_free, 0)
     managed_mem = observed_mem + reserved_mem

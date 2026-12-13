@@ -34,7 +34,10 @@ class MemoryBudget:
                     f"(jobs using {used:.1f}G)")
         if size > self.free or ("committed_mib" in self.mem and self.room <= 0):
             reason = f"need {size:.1f} MiB RAM; {self.free:.1f} free"
-            if self.mem.get("committed_mib", 0) >= self.mem.get("commit_limit_mib", float("inf")):
+            group_room = self.mem.get("cgroup_limit_mib", float("inf")) - self.mem.get("committed_mib", 0)
+            if min(group_room, self.mem.get("cgroup_free_mib", group_room)) <= self.mem["free_mib"]:
+                reason += " (cgroup memory limit)"
+            elif self.mem.get("committed_mib", 0) >= self.mem.get("commit_limit_mib", float("inf")):
                 reason += " (RAM commitments at capacity)"
             return reason
         if self.warming and size >= self.large:

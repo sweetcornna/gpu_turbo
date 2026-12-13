@@ -12,6 +12,7 @@ from . import mps, store
 from .common import VERSION, detect_backend, locked, read_json
 
 PROC = Path("/proc")
+CGROUP = Path("/sys/fs/cgroup")
 APPS = "--query-compute-apps=gpu_uuid,pid,used_memory"
 GPU = "--query-gpu=index,uuid,name,memory.total,memory.used,memory.free,utilization.gpu"
 FORMAT = "--format=csv,noheader,nounits"
@@ -73,6 +74,43 @@ def service_pids(home, runs, supervisors=None):
 def waited_ticks(fields):
     # /proc/<pid>/stat fields 16 and 17 (cutime + cstime), after pid and comm.
     return int(fields[13]) + int(fields[14])
+
+
+def cgroup_memory(pid):
+    """Visible v2 bounds for new children of the daemon, including ancestor groups."""
+    try:
+        rows = (PROC / str(pid) / "cgroup").read_text().splitlines()
+    except (OSError, UnicodeError):
+        return {}
+    path = next((line[3:] for line in rows if line.startswith("0::/")), None)
+    if not path or ".." in Path(path).parts:
+        return {}
+
+    def read(group, key):
+        try:
+            n = int((group / ("memory." + key)).read_bytes())
+            return n if n >= 0 else None
+        except (OSError, ValueError):  # Includes the literal 'max'.
+            return None
+
+    group = CGROUP / path.lstrip("/")
+    limits, room = [], []
+    while True:
+        ceiling = min((v for v in (read(group, "high"), read(group, "max")) if v is not None), default=None)
+        if ceiling is not None:
+            limits.append(ceiling)
+            current = read(group, "current")
+            if current is not None:
+                room.append(ceiling - current)
+        if group == CGROUP:
+            break
+        group = group.parent
+    result = {}
+    if limits:
+        result["cgroup_limit_mib"] = min(limits) // 1048576
+    if room:
+        result["cgroup_free_mib"] = min(room) // 1048576
+    return result
 
 
 def memory_health(mem, previous, now):
@@ -241,6 +279,19 @@ def measure(p, previous, runs, excluded, mps_root=None, supervisors=None):
     usage, totals = run_usage(procs, reaped, previous, now, cpu["ncores"])
     return dict(ts=time.time(), clock=now, stat=stat, cpu=cpu, mem=mem, cards=cards, procs=procs,
                 usage=usage, cpu_totals=totals, failures=failures, no_gpus=no_gpus)
+
+
+def sample(db, home, p, previous):
+    runs = db.execute("SELECT run_id,nonce FROM runs WHERE ended_at IS NULL").fetchall()
+    supervisors = {}
+    excluded = service_pids(home, runs, supervisors)
+    pipes = None if p.get("accelerator") == "npu" else mps.root(home, p)
+    raw = measure(p, previous, runs, excluded, pipes, supervisors=supervisors)
+    # A fresh status RPC can run in a different login scope than the scheduler.
+    daemon = excluded.difference(supervisors.values())
+    if len(daemon) == 1:
+        raw["mem"].update(cgroup_memory(daemon.pop()))
+    return raw, runs, excluded
 
 
 def snapshot(db, home, p, raw):

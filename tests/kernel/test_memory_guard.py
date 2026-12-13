@@ -25,6 +25,23 @@ def active(name, size, rss, start=1, **kw):
 
 
 class MemoryGuard(unittest.TestCase):
+    def test_cgroup_bounds_full_commitments_and_immediate_room(self):
+        policy = dict(POLICY, mem_limit_mib=350*G, mem_reserve_mib=8*G)
+        jobs = [active("late-growth", 375*G, 100*G), batch("next", 1)]
+        host = dict(total=515601, available=350*G, policy=policy)
+        mem, plan = run(jobs, **host)
+        self.assertEqual(mem["free_mib"], 180)
+        self.assertTrue(plan["grants"])
+        mem, plan = run(jobs, cgroup_limit_mib=375*G, cgroup_free_mib=140*G, **host)
+        self.assertEqual((mem["commit_limit_mib"], mem["free_mib"]), (375*G, 0))
+        self.assertFalse(plan["grants"])
+        self.assertIn("cgroup", plan["queue"]["next"]["blocked_reason"])
+        mem, plan = run([batch("one", 8*G), batch("two", 8*G)],
+                        cgroup_limit_mib=375*G, cgroup_free_mib=12*G, **host)
+        self.assertEqual(mem["free_mib"], 12*G)
+        self.assertEqual(len(plan["grants"]), 1)
+        self.assertFalse(run([batch("zero", 0)], cgroup_limit_mib=375*G, cgroup_free_mib=-1, **host)[1]["grants"])
+
     def test_delayed_growth_cannot_oversell_physical_ram(self):
         jobs = [active("first", 44*G, G), active("second", 44*G, G)]
         mem, result = run(jobs + [batch("small", 2*G), batch("more", 1, enqueued_at=1)],
