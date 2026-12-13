@@ -84,7 +84,9 @@ def memory_health(mem, previous, now):
         if kills > previous.get("oom_kills", kills):
             mem["oom_until"] = now + 60
     except (OSError, StopIteration, IndexError, ValueError):
-        pass
+        # Keep the last known counter across a transient gap in /proc.
+        if "oom_kills" in previous:
+            mem["oom_kills"] = previous["oom_kills"]
     if previous.get("oom_until", 0) > now:
         mem["oom_until"] = max(previous["oom_until"], mem.get("oom_until", 0))
     try:

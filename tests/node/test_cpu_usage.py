@@ -12,6 +12,14 @@ HZ = os.sysconf("SC_CLK_TCK")
 
 
 class MemoryHealthTests(unittest.TestCase):
+    def test_missing_sample_does_not_drop_the_oom_baseline(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(probe, "PROC", Path(tmp)):
+            gap, recovered = {}, {}
+            probe.memory_health(gap, {"oom_kills": 7}, 10)
+            (Path(tmp) / "vmstat").write_text("oom_kill 8\n")
+            probe.memory_health(recovered, gap, 12)
+            self.assertEqual(recovered.get("oom_until"), 72)
+
     def test_optional_counters_and_repeated_oom_extend_hold(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(probe, "PROC", Path(tmp)):
             current = {}

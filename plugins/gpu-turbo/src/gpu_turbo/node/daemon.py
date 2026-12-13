@@ -183,7 +183,8 @@ def reconcile_run(db, home, status, raw, nonces, j, r, seen, utils, now):
     if stamp is not None and r["state"] == "starting":
         r.update(state="running", started_at=stamp)
         db.execute("UPDATE runs SET state='running',started_at=? WHERE run_id=?", (stamp, r["run_id"]))
-        j["state"] = "running"
+        # Account the real start on this tick, even after a delayed launch.
+        j.update(state="running", started_at=stamp)
         store.save(db, j)
         store.event(db, p["host"], "job.started", j, dict(run=r["run_id"]), stamp)
     if exit_info is not None or orphans == []:

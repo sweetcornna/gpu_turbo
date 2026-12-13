@@ -83,6 +83,10 @@ def connect(home):
         finally:
             os.close(fd)
     boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    # Read-only RPCs can use WAL while the daemon is writing. Only recovery
+    # needs the writer lock. Recheck inside it in case another caller won.
+    if meta(db, "boot_id") == boot:
+        return db
     with transaction(db, True):
         if meta(db, "boot_id") != boot:
             now = time.time()

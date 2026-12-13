@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import hashlib
 import io
 import json
@@ -147,6 +148,18 @@ class RuntimeTests(unittest.TestCase):
         Path(r["log"]).parent.mkdir(exist_ok=True)
         atomic(folder / "launch.json", json.loads(r["launch"]))
         return folder
+
+    def test_watch_does_not_wait_for_an_unrelated_write_transaction(self):
+        # On an already initialized boot a reader only needs the last committed state.
+        def read():
+            with closing(store.connect(self.home)) as db:
+                return rpc.watch(db, dict(checks=[dict(session="s", cursor=0)]))
+
+        with ThreadPoolExecutor(1) as pool:
+            with store.transaction(self.db, True):
+                store.event(self.db, "test", "pending", dict(session="s"), {}, time.time())
+                self.assertEqual(pool.submit(read).result(timeout=2), dict(ready=[]))
+        self.assertEqual(read(), dict(ready=[0]))
 
     def test_b01_concurrent_submit(self):
         env = dict(os.environ)
@@ -558,18 +571,20 @@ class RuntimeTests(unittest.TestCase):
             daemon.tick(self.db, self.home)
         self.assertEqual([self.state(s["id"]) for s in specs], ["starting", "queued", "starting"])
         rows = self.db.execute("SELECT job_id,nonce FROM runs").fetchall()
+        # The supervisor may take longer than the warm-up interval to start.
+        # Let reconcile discover the real start instead of pre-setting it.
         for j in store.jobs(self.db, "WHERE state='starting'"):
-            j.update(state="running")
+            j["granted_at"] -= 60
             store.save(self.db, j)
         for row in rows:
             raw["usage"][row["nonce"]] = dict(observed_cpus=0, observed_rss_mib=1)
         start = time.time()
-        self.db.execute("UPDATE runs SET state='running', started_at=?", (start,))
         with patch.object(probe, "measure", return_value=raw), patch.object(
                 daemon, "observe_run", return_value=(start, None, None)):
             for age, state in [(5, "queued"), (30, "starting")]:
                 raw["ts"] = start + age
                 daemon.tick(self.db, self.home)
+                self.assertEqual(self.state("first"), "running")
                 self.assertEqual(self.state("second"), state)
 
     def test_fixed_memory_rpc_validation(self):
