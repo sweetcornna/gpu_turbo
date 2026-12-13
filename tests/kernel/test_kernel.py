@@ -352,6 +352,74 @@ class KernelTests(unittest.TestCase):
         self.assertEqual(latest, dict(ncores=8, busy=6, busy_ema=4))
         self.assertNotIn("busy", cpu_sample(before, dict(before, ncores=8), 4, 0.5))
 
+    def test_elastic_memory_frees_unused_request_under_both_host_and_soft_limit(self):
+        cpu = dict(ncores=16, busy=3, busy_ema=2)
+        # MemAvailable already excludes the resident 1 + 2 GiB. Only the
+        # fixed job's unused 2 GiB must still be deducted.
+        mem = dict(available_mib=12 * 1024)
+        ordinary = job("legacy", state="running", started_at=100, observed_cpus=0,
+                       mem_mib=8 * 1024, observed_rss_mib=1024, fixed_cpus=True, cpus=4)
+        ordinary["res"].pop("fixed_mem")
+        fixed = job("fixed", gpus=(0, 0), state="running", started_at=100, observed_cpus=0,
+                    fixed_mem=True, mem_mib=4096, observed_rss_mib=2048, cpus=4)
+        waiting = [job("first", gpus=(0, 0), mem_mib=6144),
+                   job("second", gpus=(0, 0), mem_mib=3072, enqueued_at=1)]
+        state = dict(jobs=[ordinary, fixed] + waiting, profiles={}, last_grant_at={})
+        for limit, free in [(None, 8192), (11 * 1024, 6144)]:
+            p = dict(POLICY, mem_reserve_mib=2048, mem_limit_mib=limit)
+            before = account_host(cpu, mem, state["jobs"], p, 129.99)
+            self.assertFalse(schedule(state, dict(before, gpus=[]), p, 129.99)["grants"])
+            snap = account_host(cpu, mem, state["jobs"], p, 130)
+            self.assertEqual(snap["cpu"]["free"], 9)
+            m = snap["mem"]
+            self.assertEqual((m["managed_mib"], m["reserved_unused_mib"], m["elastic_unused_mib"],
+                              m["free_mib"]), (5120, 2048, 7168, free))
+            if limit:
+                self.assertEqual(m["limit_free_mib"], free)
+            result = schedule(state, dict(snap, gpus=[]), p, 130)
+            self.assertEqual([(g["job"], g["mem_mib"]) for g in result["grants"]], [("first", 6144)])
+            self.assertIn("RAM", result["queue"]["second"]["blocked_reason"])
+            self.assertEqual(ordinary["res"]["mem_mib"], 8192)
+
+    def test_memory_retained_until_running_and_measured(self):
+        cpu = dict(ncores=8, busy=1, busy_ema=1)
+        mem = dict(available_mib=10000)
+        live = job("active", state="running", started_at=10, observed_cpus=0,
+                   mem_mib=8000, observed_rss_mib=1000)
+        def capacity(j, at=40, policy=POLICY):
+            return account_host(cpu, mem, [j], policy, at)["mem"]
+        self.assertEqual(capacity(live)["free_mib"], 10000)
+        for change in (dict(state="starting"), dict(state="orphaned"), dict(state="granted"),
+                       dict(kind="reserve"), dict(started_at=None), dict(res=dict(live["res"], fixed_mem=True))):
+            with self.subTest(change=change):
+                self.assertEqual(capacity(dict(live, **change))["free_mib"], 3000)
+        self.assertEqual(capacity(live, at=None)["managed_mib"], 8000)
+        self.assertEqual(capacity(live, policy=dict(POLICY, elastic=False))["free_mib"], 3000)
+        for inactive in ("held", "queued", "succeeded"):
+            self.assertEqual(capacity(dict(live, state=inactive))["managed_mib"], 0)
+        for rss in (0, None, -1, float("nan"), float("inf"), True):
+            self.assertEqual(capacity(dict(live, observed_rss_mib=rss))["free_mib"], 2000)
+        del live["observed_rss_mib"]
+        self.assertEqual(capacity(live)["free_mib"], 2000)
+
+    def test_memory_growth_blocks_new_grants_and_missing_sample_restores_request(self):
+        p = dict(POLICY, mem_limit_mib=10000, mem_reserve_mib=1000)
+        cpu = dict(ncores=8, busy=1, busy_ema=1)
+        tenant = job("worker", state="running", started_at=0, observed_cpus=1, mem_mib=8000)
+        other = job("next", gpus=(0, 0), mem_mib=3000)
+        for rss, managed, allowed in [(1500, 1500, True), (7500, 7500, False), (11000, 11000, False),
+                                      (None, 8000, False), (1200, 1200, True)]:
+            live = dict(tenant) if rss is None else dict(tenant, observed_rss_mib=rss)
+            state = dict(jobs=[live, other], profiles={}, last_grant_at={})
+            snap = account_host(cpu, dict(available_mib=20000), state["jobs"], p, 50)
+            self.assertEqual(snap["mem"]["managed_mib"], managed)
+            self.assertEqual(snap["mem"]["free_mib"], 10000 - managed)
+            self.assertEqual(bool(schedule(state, dict(snap, gpus=[]), p, 50)["grants"]), allowed)
+        for request in (0, 512, 4096):
+            live = dict(tenant, observed_rss_mib=5000, res=dict(tenant["res"], mem_mib=request))
+            snap = account_host(cpu, dict(available_mib=1200), [live], p, 50)
+            self.assertEqual((snap["mem"]["free_mib"], snap["mem"]["managed_mib"]), (200, 5000))
+
     def test_memory_soft_limit(self):
         live = job("live", gpus=(0, 0), cpus=0, mem_mib=3000, state="running", observed_rss_mib=1000)
         cpu, mem = dict(ncores=8, busy_ema=0), dict(total_mib=16000, available_mib=10000)

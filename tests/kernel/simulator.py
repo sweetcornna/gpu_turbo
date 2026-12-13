@@ -10,7 +10,7 @@ POLICY = dict(vram_margin_mib=512, foreign_headroom_mib=2048, clean_threshold_mi
 
 
 def job(jid, vram=1024, gpus=(1, 1), project="p", enqueued_at=0, **changes):
-    res = dict(gpus=list(gpus), vram_mib=vram, cpus=1, fixed_cpus=False, mem_mib=0,
+    res = dict(gpus=list(gpus), vram_mib=vram, cpus=1, fixed_cpus=False, mem_mib=0, fixed_mem=False,
                light=False, exclusive=False, fixed_vram=False)
     for key in list(changes):
         if key in res:

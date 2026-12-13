@@ -22,7 +22,7 @@ def normalize(spec, p, now):
     kind = spec.get("kind", "batch")
     check(kind in ("reserve", "batch"), "invalid kind")
     res = dict(gpus=[1, 1], vram_mib=None, fixed_vram=False, exclusive=False, light=False,
-               cpus=None, fixed_cpus=False, mem_mib=0, mps=True)
+               cpus=None, fixed_cpus=False, mem_mib=0, fixed_mem=False, mps=True)
     res.update(spec["res"])
     gpus = res["gpus"]
     check(isinstance(gpus, list) and len(gpus) == 2 and all(type(n) is int for n in gpus)
@@ -30,9 +30,10 @@ def normalize(spec, p, now):
     for k in ("cpus", "vram_mib", "mem_mib"):
         v = res[k]
         check(v is None and k != "mem_mib" or type(v) is int and v >= 0, "invalid " + k)
-    for k in ("light", "exclusive", "mps", "fixed_vram", "fixed_cpus"):
+    for k in ("light", "exclusive", "mps", "fixed_vram", "fixed_cpus", "fixed_mem"):
         check(type(res[k]) is bool, "invalid " + k)
     check(not res["fixed_cpus"] or res["cpus"], "fixed_cpus requires positive cpus")
+    check(not res["fixed_mem"] or res["mem_mib"], "fixed_mem requires positive mem_mib")
     if gpus == [0, 0] and res["cpus"] is None:
         res["cpus"] = 1
     check(not res["fixed_vram"] or (gpus[0] and res["vram_mib"]), "fixed_vram requires GPUs and positive vram_mib")

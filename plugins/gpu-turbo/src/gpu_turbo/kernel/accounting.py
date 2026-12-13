@@ -1,9 +1,11 @@
+import math
+
 from .capacity import margin
 from .lifecycle import restore_whole, update_lease
 
 
 ACTIVE = {"starting", "running", "orphaned", "granted"}
-CPU_WARMUP_S = 30
+HOST_WARMUP_S = 30
 
 
 def classify(card, policy):
@@ -88,27 +90,45 @@ def reconcile_card(card, starts, profiles, policy, now, was_overcommitted):
 
 
 def account_host(cpu, mem, jobs, policy, sampled_at=None):
-    active = [job for job in jobs if job["state"] in ACTIVE]
     reserved_unused = elastic_unused = 0
-    for j in active:
-        unused = max(0, j.get("granted_cpus", j["res"]["cpus"]) - j.get("observed_cpus", 0))
+    reserved_mem = elastic_mem = observed_mem = 0
+    for j in jobs:
+        if j["state"] not in ACTIVE:
+            continue
+        res = j["res"]
         start = j.get("started_at")
-        if (policy.get("elastic", True) and j["state"] == "running" and j["kind"] == "batch"
-                and not j["res"].get("fixed_cpus") and "observed_cpus" in j and "busy" in cpu
-                and start is not None and sampled_at is not None and sampled_at - start >= CPU_WARMUP_S):
+        # The probe emits observed_cpus (including 0) only for a process with
+        # matching PID, start time and run nonce in two consecutive samples.
+        elastic = (policy.get("elastic", True) and j["state"] == "running" and j["kind"] == "batch"
+                   and "observed_cpus" in j and start is not None and sampled_at is not None
+                   and sampled_at - start >= HOST_WARMUP_S)
+        unused = max(0, j.get("granted_cpus", res["cpus"]) - j.get("observed_cpus", 0))
+        if elastic and not res.get("fixed_cpus") and "busy" in cpu:
             elastic_unused += unused
         else:
             reserved_unused += unused
+
+        rss = j.get("observed_rss_mib")
+        if type(rss) not in (int, float) or not math.isfinite(rss) or rss <= 0:
+            rss = 0
+        observed_mem += rss
+        unused_mib = max(0, res["mem_mib"] - rss)
+        if elastic and rss and not res.get("fixed_mem"):
+            elastic_mem += unused_mib
+        else:
+            reserved_mem += unused_mib
     # React to a burst immediately and let the moving average smooth the return to idle.
     busy = max(cpu["busy_ema"], cpu.get("busy", cpu["busy_ema"]))
     cpu_out = dict(cpu, free=cpu["ncores"] - policy["cpu_reserve"] - busy - reserved_unused,
                    reserved_unused=reserved_unused, elastic_unused=elastic_unused)
-    mem_debt = sum(max(0, j["res"]["mem_mib"] - j.get("observed_rss_mib", 0)) for j in active)
-    managed_mem = sum(max(j["res"]["mem_mib"], j.get("observed_rss_mib", 0)) for j in active)
-    host_free = mem["available_mib"] - policy["mem_reserve_mib"] - mem_debt
+    # MemAvailable already reflects resident pages. Only the managed-job
+    # soft limit needs to count RSS explicitly, including any overrun.
+    host_free = mem["available_mib"] - policy["mem_reserve_mib"] - reserved_mem
+    managed_mem = observed_mem + reserved_mem
     limit = policy.get("mem_limit_mib")
     free_mib = host_free if limit is None else min(host_free, limit - managed_mem)
-    mem_out = dict(mem, free_mib=free_mib, managed_mib=managed_mem)
+    mem_out = dict(mem, free_mib=free_mib, managed_mib=managed_mem,
+                   reserved_unused_mib=reserved_mem, elastic_unused_mib=elastic_mem)
     if limit is not None:
         mem_out["limit_mib"] = limit
         mem_out["limit_free_mib"] = limit - managed_mem

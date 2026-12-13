@@ -484,6 +484,49 @@ class RuntimeTests(unittest.TestCase):
         self.assertNotIn("started_at", stored)
         self.assertNotIn("observed_cpus", stored)
 
+    def test_elastic_memory_legacy_job_releases_only_with_paired_live_sample(self):
+        self.configure(mem_limit_mib=256)
+        p = policy(self.home, self.settings)
+        tenant = self.spec("tenant", cpu=True)
+        tenant["res"].update(mem_mib=256, fixed_cpus=True)
+        self.prepared([tenant])
+        nonce, launch = self.db.execute("SELECT nonce,launch FROM runs WHERE job_id='tenant'").fetchone()
+        self.assertEqual(json.loads(launch)["env"]["GPU_TURBO_MEM_MIB"], "256")
+        start = time.time() - 60
+        self.db.execute("UPDATE runs SET state='running',started_at=?", (start,))
+        running, = store.jobs(self.db)
+        running["state"] = "running"
+        running["res"].pop("fixed_mem")
+        store.save(self.db, running)
+        waiting = self.spec("waiting", cpu=True)
+        waiting["res"].update(mem_mib=128, fixed_mem=True)
+        rpc.submit(self.db, [waiting], p, time.time())
+        procs = {"42": dict(nonce=nonce, start="11", ticks=20, rss=1024)}
+        with patch.object(probe, "processes", return_value=procs):
+            first = probe.measure(p, {}, [dict(nonce=nonce)], set())
+            second = probe.measure(p, first, [dict(nonce=nonce)], set())
+        for raw, expected in [(first, "queued"), (second, "starting")]:
+            raw["cpu"] = dict(ncores=8, busy=2, busy_ema=2)
+            s = probe.snapshot(self.db, self.home, p, raw)
+            rss = raw["usage"][nonce]["observed_rss_mib"]
+            self.assertEqual(s["mem"]["managed_mib"], 256 if expected == "queued" else rss)
+            with patch.object(probe, "measure", return_value=raw), patch.object(
+                    daemon, "observe_run", return_value=(start, None, None)):
+                daemon.tick(self.db, self.home)
+            self.assertEqual(self.state("waiting"), expected)
+        stored, = store.jobs(self.db, "WHERE id='tenant'")
+        self.assertNotIn("observed_rss_mib", stored)
+        self.assertEqual(stored["res"]["mem_mib"], 256)
+        self.assertTrue(store.jobs(self.db, "WHERE id='waiting'")[0]["res"]["fixed_mem"])
+
+    def test_fixed_memory_rpc_validation(self):
+        p = policy(self.home, self.settings)
+        spec = self.spec("test", cpu=True)
+        for size, fixed in [(0, True), (-1, True), (1, "yes"), (1, 1), (None, False), (True, True)]:
+            spec["res"].update(mem_mib=size, fixed_mem=fixed)
+            with self.assertRaises(ValueError):
+                rpc.normalize(spec, p, time.time())
+
     def test_b15_status_predicts_grant(self):
         self.gpus([0, 0])
         self.prepared([self.spec("tenant", reserve=True)])

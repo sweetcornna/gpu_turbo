@@ -100,8 +100,13 @@ def status(hosts):
         cpu = s["cpu"]
         detail = (" (%.1f unused cores kept in reserve)" % cpu["reserved_unused"]
                   if cpu.get("reserved_unused", 0) else "")
-        lines.append("%s%s  CPU %.1f/%d schedulable%s  RAM %d MiB free" % (
-            h, "" if s["deployed"] else " [not deployed]", cpu["free"], cpu["ncores"], detail, s["mem"]["free_mib"]))
+        mem = s["mem"]
+        ram = "RAM %d MiB schedulable" % mem["free_mib"]
+        if "elastic_unused_mib" in mem:
+            ram += " (unused: %d MiB reserved, %d MiB released)" % (
+                mem["reserved_unused_mib"], mem["elastic_unused_mib"])
+        lines.append("%s%s  CPU %.1f/%d schedulable%s  %s" % (
+            h, "" if s["deployed"] else " [not deployed]", cpu["free"], cpu["ncores"], detail, ram))
         if "warning" in s:
             lines.append("  " + s["warning"])
         for g in s["gpus"]:
@@ -239,7 +244,7 @@ def text(op, out):
     if op == "info":
         return job_info(out)
     if op == "capacity":
-        lines = ["%s CPU %.1f schedulable, RAM %d MiB free" % (h["host"], h["free_cpus"], h["free_mem_mib"])
+        lines = ["%s CPU %.1f schedulable, RAM %d MiB schedulable" % (h["host"], h["free_cpus"], h["free_mem_mib"])
                  for h in out["cpu"]]
         lines.extend("%s %s" % (j["id"], j["blocked_reason"]) for j in out["queued"])
         if unprofiled(out):

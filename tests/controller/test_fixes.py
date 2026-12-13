@@ -195,6 +195,25 @@ class ControllerFixes(ControllerFixture):
         self.assertIn("choose one", self.call("submit", "-f", str(path), code=2)["error"])
         self.assertIn("positive", self.call("submit", "--fixed-cpus", "0", "--", "true", code=2)["error"])
 
+    def test_memory_modes_cli_array_and_jsonl(self):
+        def allocation(row):
+            res = self.client.info(row["id"])[1]["job"]["res"]
+            return res["mem_mib"], res["fixed_mem"]
+        default, = self.call("submit", "--", "true")["jobs"]
+        self.assertEqual(allocation(default), (0, False))
+        ordinary, = self.call("submit", "--mem", "3.5GiB", "--fixed-cpus", "1", "--", "true")["jobs"]
+        self.assertEqual(allocation(ordinary), (3584, False))
+        rows = self.call("submit", "--gpus", "0", "--array", "1-2", "--fixed-mem", "4G", "--", "true")["jobs"]
+        self.assertEqual([allocation(row) for row in rows], [(4096, True)] * 2)
+        path = self.dir / "mem.jsonl"
+        path.write_text('{"command":"true","fixed_mem":"3G"}\n{"command":"true","mem":"3072M"}\n')
+        rows = self.call("submit", "-f", str(path))["jobs"]
+        self.assertEqual([allocation(row) for row in rows], [(3072, True), (3072, False)])
+        path.write_text('{"command":"true","mem":"0","fixed_mem":"1G"}\n')
+        self.assertIn("choose one", self.call("submit", "-f", str(path), code=2)["error"])
+        self.assertIn("positive", self.call("submit", "--fixed-mem", "0", "--", "true", code=2)["error"])
+        self.assertIn("--mem", self.call("submit", "--mem", "0", "--fixed-mem", "2G", "--", "x", code=2)["error"])
+
     def test_no_mps_opts_a_job_out(self):
         mps = lambda row: self.client.info(row["id"])[1]["job"]["res"]["mps"]
         default, = self.call("submit", "--", "true")["jobs"]

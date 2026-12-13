@@ -81,7 +81,9 @@ def parser():
         cpu = q.add_mutually_exclusive_group()
         cpu.add_argument("--cpus", type=int, metavar="N", help="启动所需核数，普通任务默认弹性")
         cpu.add_argument("--fixed-cpus", type=int, metavar="N", help="全程按指定核数预留")
-        q.add_argument("--mem", default="0", metavar="SIZE")
+        mem = q.add_mutually_exclusive_group()
+        mem.add_argument("--mem", metavar="SIZE", help="启动所需主机内存，普通任务默认弹性")
+        mem.add_argument("--fixed-mem", metavar="SIZE", help="全程预留指定的主机内存")
         q.add_argument("--tag", action="append", default=[])
         q.add_argument("--priority", choices=PRIORITY, default="normal")
         for opt in ("name", "project", "cwd", "time-limit", "idle-timeout"):
@@ -178,12 +180,17 @@ def job_spec(opt, ctx, client, index, group):
     cpus = opt.cpus if opt.fixed_cpus is None else opt.fixed_cpus
     if opt.fixed_cpus is not None:
         check(cpus > 0, "--fixed-cpus requires a positive number of CPUs")
+    check(opt.mem is None or opt.fixed_mem is None, "choose one of --mem and --fixed-mem")
+    mem = opt.mem if opt.fixed_mem is None else opt.fixed_mem
+    mem_mib = mib(mem) if mem is not None else 0
+    if opt.fixed_mem is not None:
+        check(mem_mib > 0, "--fixed-mem requires a positive size")
     job = dict(id=uid("j"), group=group, array_index=index, owner=ctx["owner"],
                name=opt.name or (cmd.split()[0] if cmd else "reserve"), project=opt.project or ctx["project"],
                command=cmd, variants=chosen, kind="batch" if cmd else "reserve",
                after=opt.after.split(",") if opt.after else [], priority=PRIORITY[opt.priority],
                tags=[opt.tag] if isinstance(opt.tag, str) else opt.tag, retries_oom=opt.retries_oom, enqueued_at=time.time(),
-               res=dict(gpus=gpus, cpus=cpus, mem_mib=mib(opt.mem),
+               res=dict(gpus=gpus, cpus=cpus, mem_mib=mem_mib,
                         exclusive=opt.exclusive, light=opt.light, vram_mib=vram_mib),
                time_limit_s=duration(opt.time_limit) if opt.time_limit else None,
                idle_timeout_s=duration(opt.idle_timeout) if opt.idle_timeout else None)
@@ -191,6 +198,8 @@ def job_spec(opt, ctx, client, index, group):
         job["res"]["fixed_vram"] = True
     if opt.fixed_cpus is not None:
         job["res"]["fixed_cpus"] = True
+    if opt.fixed_mem is not None:
+        job["res"]["fixed_mem"] = True
     if opt.no_mps:
         # Sent only to opt out, so requests to hosts without MPS stay unchanged.
         job["res"]["mps"] = False

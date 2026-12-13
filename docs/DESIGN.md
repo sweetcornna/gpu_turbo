@@ -97,7 +97,8 @@
     "mps": true,                     // false = 不走主机的每卡 MPS（§8.5）；只在开启 MPS 的主机上有作用
     "cpus": 8,
     "fixed_cpus": false,             // true = 全程保留指定核数
-    "mem_mib": 32000
+    "mem_mib": 32000,
+    "fixed_mem": false               // true = 全程保留指定主机内存
   },
   "tags": ["fp8"],                   // 主机标签约束（全部满足）
   "priority": 50,                    // low=20 normal=50 high=80
@@ -164,7 +165,8 @@ SQLite 表：`meta`、`requests`（req_id 去重，保留 24 h）、`jobs`、`ru
   - **own**：有 lease 且 `external <= clean_threshold_mib`。
   - **ext**：`external > clean_threshold_mib`。
 - CPU 可排核数为 `ncores − cpu_reserve − max(busy, busy_ema) − reserved_unused`。`busy` 是最近一个整机采样区间的忙核数，`busy_ema` 是平滑值。`reserved_unused` 只累计仍须保留的未用核数。可借用的未用核数记作 `elastic_unused`，已体现在可排量里。
-- 内存：`free_mem = MemAvailable − mem_reserve − Σ_job max(0, reserved_mem − observed_rss)`。
+- 主机内存的未用量为各活跃任务的 `max(0, mem_mib − observed_rss_mib)`。其中可借用的合计记作 `elastic_unused_mib`，仍需保留的合计记作 `reserved_unused_mib`。未测到有效常驻内存（RSS）时按零抵扣，并保留完整请求。
+- 系统可用量为 `MemAvailable − mem_reserve_mib − reserved_unused_mib`，已在物理内存中体现的 RSS 不再扣一次。任务记账总量为 `managed_mib = Σ RSS + reserved_unused_mib`，超出申请的用量同样计入。设置了软上限时，`free_mib` 取系统可用量与 `mem_limit_mib − managed_mib` 的较小值。未用额度只在上述两项中各释放一次。
 
 ### 6.4 一个任务要多少显存
 
@@ -250,6 +252,10 @@ pass(now):
 纯 CPU 任务只过 CPU / 内存检查，环境里 `CUDA_VISIBLE_DEVICES=""`。GPU 任务默认 `cpus = min(8, ncores // ngpus)`，同样记账；这个默认值是**软请求**：授予时取 `min(默认值, 当前可用核数)`、下限 1，可用核数不足不会让 GPU 任务排队（CPU 可压缩，让卡闲着的代价更大；机器上别人的进程占满 CPU 是常态）。显式 `--cpus` 与纯 CPU 任务仍是硬约束；软请求同样服从饥饿任务的 CPU 保护。线程数经 `OMP_NUM_THREADS` 等环境变量下发，不绑核。
 
 普通批任务启动满 30 秒后，同一运行的进程在连续两次采样中可识别，整机忙核数也可测时，GTB 将未用的 CPU 额度开放给其他任务。首次采样、启动期、无法确认用量、失去监管、交互式预留及 `--fixed-cpus N` 都按完整授予量记账，已计入整机负载的任务用量从预留中抵扣。禁用主机策略 `elastic` 也会保留完整额度。升级前提交的普通任务在满足相同条件时自动生效。运行中的任务仍可增加线程用量，多个任务同时忙起来时由操作系统分配 CPU 时间。
+
+每个任务启动时都要满足完整的主机内存请求，同一轮授予也按全额扣减。普通批任务使用 `--mem` 时，运行满 30 秒、连续两次采样识别到同一进程（PID、启动时间和运行标记一致）且当前 RSS 为正，才按实测 RSS 记账。此后每轮按最新用量重算，采样丢失时恢复预留。任务等待依赖或排队时不占用运行额度，饥饿任务的队列保护维持原规则。`--fixed-mem`、交互式 `reserve/exec`、关闭 `elastic` 和未满足采样条件的任务都保留完整额度。CPU 和内存可独立指定固定预留。旧批任务默认参与，`GPU_TURBO_MEM_MIB` 始终保留原请求值。
+
+RSS 按可归属的进程相加，共享页可能多计，未携带运行标记的子进程或独立的共享内存文件可能漏计。整机 `MemAvailable` 仍反映系统内存压力。GTB 不会强制收回已借出的内存，多个任务在采样间隔内同时增长仍有 OOM 风险。后期才大量分配内存的任务可用 `--fixed-mem`。
 
 ## 8. 宿主机运行时
 
@@ -367,7 +373,7 @@ gtb 默认让多个任务共卡，但不同进程在同一张卡上是分时运�
 }
 ```
 
-`gtb fleet init` 生成这份默认值。`clean_threshold_mib` 按机器设：l40 每张卡常驻别人约 1 GiB 的空闲 Jupyter 上下文，所以放宽到 1536；其他机器上 1.4 GiB 的进程是真在用，不能算干净。主机策略随部署推到宿主机（`policy.json`），daemon 自给自足。`mem_limit_mib`（默认 null）给本机 gtb 任务的内存总量设软上限：已授予任务按 max(声明的 `--mem`, 实测 RSS) 累加，超过上限的任务排队并给出原因；它只限制排布，不杀进程。每卡 MPS 的四个字段（`mps`、`mps_idle_stop_s`、`mps_mem_limit`、`mps_dir`）见 §8.5；开启 `mps` 的主机上 `gtb fleet doctor` 还检查能否找到 `nvidia-cuda-mps-control` 和 `nvidia-cuda-mps-server`。这四个字段取默认值时不计入 policy hash，所以 0.2.11 的 controller 仍能与保持默认值的新宿主机配合（MPS 照常开启）；要把某台主机设成非默认值（如 `mps: false`），controller 须是 0.2.12 及以上。
+`gtb fleet init` 生成这份默认值。`clean_threshold_mib` 按机器设：l40 每张卡常驻别人约 1 GiB 的空闲 Jupyter 上下文，所以放宽到 1536；其他机器上 1.4 GiB 的进程是真在用，不能算干净。主机策略随部署推到宿主机（`policy.json`），daemon 自给自足。`mem_limit_mib`（默认 null）给本机 gtb 任务的内存总量设软上限：按 §6.3 的 `managed_mib` 记账，超过上限的任务排队并给出原因；它只限制排布，不杀进程。每卡 MPS 的四个字段（`mps`、`mps_idle_stop_s`、`mps_mem_limit`、`mps_dir`）见 §8.5；开启 `mps` 的主机上 `gtb fleet doctor` 还检查能否找到 `nvidia-cuda-mps-control` 和 `nvidia-cuda-mps-server`。这四个字段取默认值时不计入 policy hash，所以 0.2.11 的 controller 仍能与保持默认值的新宿主机配合（MPS 照常开启）；要把某台主机设成非默认值（如 `mps: false`），controller 须是 0.2.12 及以上。
 
 ### 9.2 项目档案 `.gpu-turbo.json`（仓库根）
 
@@ -416,7 +422,7 @@ gtb hook --host claude|codex|agy <event>     各平台 hook 的统一入口（�
 gtb install [--agent claude|codex|agy|all]   在 ~/.local/bin 放 gtb 启动脚本，并打印各平台的安装命令
 ```
 
-资源选项：`-H/--host a,b`、`--gpus N|MIN-MAX`、`--vram 20G`、`--exclusive`、`--light`、`--no-mps`、`--cpus N | --fixed-cpus N`、`--mem 32G`、`--tag fp8`、`--priority low|normal|high`、`--name`、`--project`、`--cwd`、`--env K=V`、`--time-limit D`、`--idle-timeout D`、`--retries-oom N`、`--sync`。数组里 `{i}` 展开为下标。`-f jobs.jsonl` 每行一个 JSON 对象：键是选项名（下划线形式，如 `vram`、`gpus`、`after`、`name`），值是命令行上的写法（字符串），命令放在 `command`。
+资源选项：`-H/--host a,b`、`--gpus N|MIN-MAX`、`--vram 20G`、`--exclusive`、`--light`、`--no-mps`、`--cpus N | --fixed-cpus N`、`--mem 32G | --fixed-mem 32G`、`--tag fp8`、`--priority low|normal|high`、`--name`、`--project`、`--cwd`、`--env K=V`、`--time-limit D`、`--idle-timeout D`、`--retries-oom N`、`--sync`。数组里 `{i}` 展开为下标。`-f jobs.jsonl` 每行一个 JSON 对象：键是选项名（下划线形式，如 `vram`、`gpus`、`fixed_mem`、`after`、`name`），值是命令行上的写法（字符串），命令放在 `command`。
 
 退出码：0 成功；2 用法错误；`run` 与单任务 `wait --for finished` 透传任务退出码；120 cancelled；121 lost；122 timeout；123 oom（重试耗尽）；124 wait 超时；125 传输错误或宿主机拒绝（投递结果未知时也是 125，并提示“已记入 outbox，不要重新提交”）；70 gtb 自身的未预料错误（只打一行 `gtb: internal error: …` 加日志路径与 `next: gtb fleet doctor`，不向 agent 打 traceback）；126 请求不可能被任何机器满足。
 
@@ -561,7 +567,8 @@ hook 的行为（三家同一套逻辑，输入输出格式由 `--host` 适配�
                 "exclusive": false, "elastic": false, "mps": false, "granted_at": 1796460000.0}]
   }],
   "cpu": {"ncores": 128, "busy": 28.0, "busy_ema": 27.3, "reserved_unused": 2.0, "elastic_unused": 12.5, "free": 96.0},
-  "mem": {"total_mib": 386582, "available_mib": 137793, "free_mib": 120000},
+  "mem": {"total_mib": 386582, "available_mib": 137793, "free_mib": 120000, "managed_mib": 80000,
+          "reserved_unused_mib": 9601, "elastic_unused_mib": 16384},
   "jobs": [{"id": "j-…", "prev": null, "state": "queued", "kind": "batch", "project": "…", "session": "…",
             "group": null, "name": "…", "priority": 50, "enqueued_at": 1796462000.0,
             "starving": false, "pinned": false, "blocked_reason": "need 40000 MiB on 1 GPU; best is GPU2 with 4198",
