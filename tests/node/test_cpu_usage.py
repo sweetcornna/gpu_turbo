@@ -29,7 +29,12 @@ class MemoryHealthTests(unittest.TestCase):
                 for path, field, cap, current in [(leaf, "high", 375, 180), (parent, "max", 450, 440)]:
                     (path / ("memory." + field)).write_text(str(cap * 2**30))
                     (path / "memory.current").write_text(str(current * 2**30 + 1))
-                self.assertEqual(probe.cgroup_memory(42), dict(cgroup_limit_mib=375*1024, cgroup_free_mib=10239))
+                # Missing component counters fall back to the full current charge.
+                self.assertEqual(probe.cgroup_memory(42), dict(cgroup_limit_mib=375*1024, cgroup_free_mib=10239,
+                                                               cgroup_growth_mib=10239))
+                (parent / "memory.stat").write_text("shmem 2097152\nfile 23456789\nanon 322122547200\n")
+                self.assertEqual(probe.cgroup_memory(42)["cgroup_growth_mib"], 150*1024 - 2)
+                (parent / "memory.stat").write_text("anon unknown\n")
                 (parent / "memory.current").unlink()
                 (leaf / "memory.current").write_text("unknown")
                 self.assertEqual(probe.cgroup_memory(42), dict(cgroup_limit_mib=375*1024))

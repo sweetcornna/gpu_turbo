@@ -170,11 +170,17 @@ SQLite 表：`meta`、`requests`（req_id 去重，保留 24 h）、`jobs`、`ru
 - 以 MiB 为单位，记物理内存为 T，策略系统预留为 R。所有满足条件的任务合计最多借出 `floor(T / 20)`，其余未用额度继续保留。`headroom_mib = max(floor(T / 10), R + elastic_unused_mib)`。即使全部借出额度同时被原任务用回，仍为系统保留至少 R。
 - `committed_mib = Σ max(申请量, RSS)`。所有活跃任务都参加总量检查，包括按固定额度运行、启动中和失去监管的任务。按实测计费的 `managed_mib = Σ RSS + reserved_unused_mib`，与 `elastic_unused_mib` 相加等于 `committed_mib`。
 - `commit_limit_mib` 取物理预算 `T − max(floor(T / 10), R)` 与可选的 `cgroup_limit_mib` 中较小值。控制端落位和节点授予使用同一预算。
-- `free_mib` 取 `MemAvailable − headroom_mib − reserved_unused_mib`、`commit_limit_mib − committed_mib`、可选的 `mem_limit_mib − managed_mib` 及 `cgroup_free_mib` 中最小值。可排量不为正时停止新增授予，包括零内存申请。已有任务继续运行。
+- `free_mib` 取 `MemAvailable − headroom_mib − reserved_unused_mib`、`commit_limit_mib − committed_mib`、可选的 `mem_limit_mib − managed_mib` 及下述控制组余量中最小值。可排量不为正时停止新增授予，包括零内存申请。已有任务继续运行。
 
 **控制组。** 宿主机按调度进程的 PID 读取 `/proc/<pid>/cgroup`，沿 `/sys/fs/cgroup` 可见的 v2 层级逐级检查。每级取有限的 `memory.high` 和 `memory.max` 中较小值作为 C。GTB 把系统的节流线也作为新任务排布边界，文件语义见 [Linux cgroup v2 内存控制器](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory)。
 
-跨层分别取 `min(C)` 和 `min(C − memory.current)`，换算成 MiB 向下取整。父组用量已含子组，不能逐级相加。组内即时余量不重复扣 RSS，文件缓存会使它偏保守。没有读到有限额度时沿用整机和策略检查。进程超出申请、组外或组内其他负载增长、任务迁入不同控制组仍可能导致内存压力。
+父组用量已含子组。以下各项分别跨层取最小值，换算成 MiB 向下取整。
+
+- 总额度 `cgroup_limit_mib` 取 C，约束任务承诺总量。
+- 即时余量 `cgroup_free_mib` 取 `C − memory.current`。文件缓存也占用这部分额度。
+- `cgroup_growth_mib` 取 `C − anon − shmem`，包含同组其他进程对匿名内存和共享内存的占用。再减去所有活跃任务尚未用到的申请量，给后期增长留出空间。两项用量来自 `memory.stat`，缺项时用 `memory.current` 代替两者之和。
+
+没有读到有限额度时沿用整机和策略检查。后期增长按估值预留，文件缓存未必可及时回收。进程超出申请、其他负载增长或任务迁入另一控制组仍可能导致内存压力。
 
 ### 6.4 一个任务要多少显存
 

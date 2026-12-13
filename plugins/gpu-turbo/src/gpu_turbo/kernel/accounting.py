@@ -1,6 +1,6 @@
 import math
 
-from .capacity import margin
+from .capacity import cgroup_room, margin
 from .lifecycle import restore_whole, update_lease
 
 
@@ -161,19 +161,17 @@ def account_host(cpu, mem, jobs, policy, sampled_at=None):
             extra["pause_reason"] = "low available memory"
         elif available < 2 * floor and mem.get("psi_full_avg10", 0) >= 5:
             extra["pause_reason"] = "memory pressure"
+    managed_mem = observed_mem + reserved_mem
+    mem_out = dict(mem, managed_mib=managed_mem, reserved_unused_mib=reserved_mem,
+                   elastic_unused_mib=elastic_mem, **extra)
     # RSS is already reflected in MemAvailable. Never subtract it twice.
     host_free = available - guard - reserved_mem
     if total is not None:
-        # A parent's current usage includes all its descendants. Compare this
-        # headroom directly, without charging the same RSS again.
-        host_free = min(host_free, extra["commit_limit_mib"] - committed, mem.get("cgroup_free_mib", available))
+        host_free = min(host_free, extra["commit_limit_mib"] - committed, cgroup_room(mem_out))
         if extra.get("pause_reason"):
             host_free = min(host_free, 0)
-    managed_mem = observed_mem + reserved_mem
     limit = policy.get("mem_limit_mib")
-    free_mib = host_free if limit is None else min(host_free, limit - managed_mem)
-    mem_out = dict(mem, free_mib=free_mib, managed_mib=managed_mem,
-                   reserved_unused_mib=reserved_mem, elastic_unused_mib=elastic_mem, **extra)
+    mem_out["free_mib"] = host_free if limit is None else min(host_free, limit - managed_mem)
     if limit is not None:
         mem_out["limit_mib"] = limit
         mem_out["limit_free_mib"] = limit - managed_mem

@@ -93,8 +93,20 @@ def cgroup_memory(pid):
         except (OSError, ValueError):  # Includes the literal 'max'.
             return None
 
+    def anon_and_shmem(group, current):
+        # File cache counts for immediate room. For later growth charge
+        # anonymous and shared memory, including processes outside GTB.
+        try:
+            stats = dict(line.split() for line in (group / "memory.stat").read_bytes().splitlines())
+            anon, shared = int(stats[b"anon"]), int(stats[b"shmem"])
+            if min(anon, shared) >= 0:
+                return anon + shared
+        except (OSError, ValueError, KeyError):
+            pass
+        return current
+
     group = CGROUP / path.lstrip("/")
-    limits, room = [], []
+    limits, room, growth = [], [], []
     while True:
         ceiling = min((v for v in (read(group, "high"), read(group, "max")) if v is not None), default=None)
         if ceiling is not None:
@@ -102,6 +114,9 @@ def cgroup_memory(pid):
             current = read(group, "current")
             if current is not None:
                 room.append(ceiling - current)
+            used = anon_and_shmem(group, current)
+            if used is not None:
+                growth.append(ceiling - used)
         if group == CGROUP:
             break
         group = group.parent
@@ -110,6 +125,8 @@ def cgroup_memory(pid):
         result["cgroup_limit_mib"] = min(limits) // 1048576
     if room:
         result["cgroup_free_mib"] = min(room) // 1048576
+    if growth:
+        result["cgroup_growth_mib"] = min(growth) // 1048576
     return result
 
 

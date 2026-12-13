@@ -25,6 +25,17 @@ def active(name, size, rss, start=1, **kw):
 
 
 class MemoryGuard(unittest.TestCase):
+    def test_cgroup_reserves_future_growth_alongside_other_processes(self):
+        # A 60G job uses 10G, other processes use 15G and file cache uses 5G.
+        # Both 20G of static headroom and 50G of immediate room look ample,
+        # but only 5G can be granted if the job later needs all 60G.
+        live = active("grow", 60*G, 10*G)
+        mem, decision = run([live, batch("too-large", 6*G), batch("fits", 5*G)],
+                            cgroup_limit_mib=80*G, cgroup_free_mib=50*G, cgroup_growth_mib=55*G)
+        self.assertEqual(mem["free_mib"], 5*G)
+        self.assertEqual([g["job"] for g in decision["grants"]], ["fits"])
+        self.assertIn("cgroup", decision["queue"]["too-large"]["blocked_reason"])
+
     def test_cgroup_bounds_full_commitments_and_immediate_room(self):
         policy = dict(POLICY, mem_limit_mib=350*G, mem_reserve_mib=8*G)
         jobs = [active("late-growth", 375*G, 100*G), batch("next", 1)]

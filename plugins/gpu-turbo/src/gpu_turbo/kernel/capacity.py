@@ -1,3 +1,6 @@
+from math import inf
+
+
 def margin(card, policy):
     foreign = card["external_mib"] > policy["clean_threshold_mib"]
     return policy["vram_margin_mib"] + (policy["foreign_headroom_mib"] if foreign else 0)
@@ -12,6 +15,13 @@ def retry_ceiling(cards, policy):
                 and c["external_mib"] <= policy["clean_threshold_mib"]), default=None)
 
 
+def cgroup_room(mem):
+    # Only future growth is missing from the group's anonymous + shared usage.
+    unused = mem.get("reserved_unused_mib", 0) + mem.get("elastic_unused_mib", 0)
+    return min(mem.get("cgroup_limit_mib", inf) - mem.get("committed_mib", 0),
+               mem.get("cgroup_free_mib", inf), mem.get("cgroup_growth_mib", inf) - unused)
+
+
 class MemoryBudget:
     """Remaining host RAM for one scheduling pass, independent of GPU placement."""
 
@@ -19,7 +29,7 @@ class MemoryBudget:
         self.mem = mem
         self.free = self.room = mem["free_mib"]
         self.limit_free = mem.get("limit_free_mib")
-        self.large = mem.get("large_job_mib") or float("inf")
+        self.large = mem.get("large_job_mib") or inf
         self.warming = mem.get("large_starting", False)
 
     def blocked_reason(self, size):
@@ -34,10 +44,9 @@ class MemoryBudget:
                     f"(jobs using {used:.1f}G)")
         if size > self.free or ("committed_mib" in self.mem and self.room <= 0):
             reason = f"need {size:.1f} MiB RAM; {self.free:.1f} free"
-            group_room = self.mem.get("cgroup_limit_mib", float("inf")) - self.mem.get("committed_mib", 0)
-            if min(group_room, self.mem.get("cgroup_free_mib", group_room)) <= self.mem["free_mib"]:
+            if cgroup_room(self.mem) <= self.mem["free_mib"]:
                 reason += " (cgroup memory limit)"
-            elif self.mem.get("committed_mib", 0) >= self.mem.get("commit_limit_mib", float("inf")):
+            elif self.mem.get("committed_mib", 0) >= self.mem.get("commit_limit_mib", inf):
                 reason += " (RAM commitments at capacity)"
             return reason
         if self.warming and size >= self.large:
