@@ -438,9 +438,7 @@ class Client:
     def footer_hosts(self, project, state, refresh):
         cache = local.cache()
         snaps = cache["hosts"]
-        received = cache.get("received", {})
-        now = time.time()
-        recent = {h: snap for h, snap in snaps.items() if now - received.get(h, cache["ts"]) <= 60}
+        recent = local.recent_hosts(cache)
         if not refresh or state["idle_acked"]:
             return recent
         used = set(state["submitted_hosts"].get(project, []))
@@ -451,8 +449,8 @@ class Client:
             def snapshot(h):
                 # A footer reads an installed node. It never probes a bare host or starts an upgrade.
                 return dict(self.transport.rpc(h, self.request(h, "status", {})), deployed=True)
-            updated = local.update_snapshots(parallel(stale, snapshot, deadline=time.monotonic() + 3), now)
-            recent.update({h: updated[h] for h in stale if h in updated})
+            now = time.time()
+            return local.update_snapshots(parallel(stale, snapshot, deadline=time.monotonic() + 3), now)
         return recent
 
     def deployed(self, h, op, **args):

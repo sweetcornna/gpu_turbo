@@ -59,7 +59,8 @@ class OutputTests(ControllerFixture):
         try:
             with patch.object(self.t, "rpc", side_effect=slow):
                 start = time.monotonic()
-                self.assertIn("IDLE for project", self.call("ps", as_json=False))
+                # A timed-out refresh must not advertise the expired idle snapshot.
+                self.assertNotIn("IDLE for project", self.call("ps", as_json=False))
                 self.assertLess(time.monotonic() - start, 3.5)
         finally:
             release.set()

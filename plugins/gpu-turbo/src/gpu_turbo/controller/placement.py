@@ -199,7 +199,7 @@ def capacity(hosts, project, profiled):
         for c in slots(s, project, now, minimum):
             gpu.append(dict(host=h, gpu=c["index"], free_mib=c["sched_free_mib"], profiled=matches,
                             **{"class": c["class"]}))
-        if s["cpu"]["free"] >= 1 and s["mem"]["free_mib"] >= 0:
+        if s["cpu"]["free"] >= 1 and s["mem"]["free_mib"] > 0:
             cpu.append(dict(host=h, free_cpus=s["cpu"]["free"], free_mem_mib=s["mem"]["free_mib"], profiled=matches))
         queued.extend(dict(id=j["id"], host=h, blocked_reason=j.get("blocked_reason") or "") for j in s["jobs"]
                       if j["project"] == project and j["state"] == "queued")

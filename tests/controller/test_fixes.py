@@ -4,11 +4,49 @@ import time
 from unittest.mock import patch
 
 from gpu_turbo.controller import api, local
-from gpu_turbo.controller.transport import RPCError
+from gpu_turbo.controller.transport import RPCError, Unreachable
 from tests.controller.test_controller import ControllerFixture
 
 
 class ControllerFixes(ControllerFixture):
+    def test_capacity_respects_ram_pause_and_unreachable_hosts(self):
+        local.project_hosts("p", ["a"])
+        snap = self.client.status("a")
+        snap["mem"].update(free_mib=0, pause_reason="recent system OOM")
+        paused = api.capacity("p", "s", {"a": snap})
+        self.assertEqual((paused["slots"], paused["cpu"]), ([], []))
+        with patch.object(self.t, "rpc", side_effect=Unreachable("offline")):
+            self.client.snapshots(["a"])
+        self.assertIsNone(api.stop_idle("s", "p"))
+        self.assertIn("a", local.cache()["hosts"])  # Keep the last job locations.
+        self.client.snapshots(["a"])
+        self.assertTrue(api.stop_idle("s", "p"))
+
+    def test_capacity_uses_only_freshest_successful_observation(self):
+        local.project_hosts("p", ["a"])
+        cache = local.cache()
+        cache["received"] = {h: time.time() - 180 for h in self.client.hosts}
+        local.save_cache(cache)
+        self.assertFalse(api.capacity("p")["slots"])
+        self.assertFalse(api.wait_actionable("s", "p", 0))
+        with patch.object(self.t, "rpc", side_effect=Unreachable("offline")):
+            self.assertFalse(self.client.footer_hosts("p", api.session_state("s"), True))
+        now = time.time()
+        snap = cache["hosts"]["a"]
+        local.update_snapshots({"a": dict(snap, ts=2)}, now)
+        local.update_snapshots({"a": dict(snap, ts=1)}, now - 1)
+        self.assertEqual(local.cache()["hosts"]["a"]["ts"], 2)
+
+    @patch("gpu_turbo.cli.follow", return_value=({}, 0))
+    def test_blank_commands_never_create_reservations(self, follow):
+        for op in ("submit", "run"):
+            for cmd in ("", "   "):
+                with self.subTest(op=op, cmd=cmd):
+                    self.assertIn("command", self.call(op, "--", cmd, code=2)["error"])
+        follow.assert_not_called()
+        self.assertFalse(any(s.jobs for s in self.t.sims.values()))
+        self.assertFalse(self.client.pending())
+
     def test_submit_replaces_cached_empty_slots(self):
         self.call("capacity")
         result = self.call("submit", "--exclusive", "--array", "1-3", "--", "true", as_json=False)

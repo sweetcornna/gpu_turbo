@@ -132,7 +132,7 @@ def pending_events(session):
 def capacity(project, session=None, hosts=None):
     session = session or local.identity(os.getcwd())[1]
     profiled = local.project_hosts(project) or session_state(session)["submitted_hosts"].get(project, [])
-    return placement.capacity(cached()["hosts"] if hosts is None else hosts, project, profiled)
+    return placement.capacity(local.recent_hosts(cached()) if hosts is None else hosts, project, profiled)
 
 
 def reportable(state, idle, *, new_only=True):
@@ -162,7 +162,7 @@ def has_active_jobs(session):
     configured = local.configured_hosts()
     for host in set(state.get("job_hosts", {}).values()).intersection(configured):
         # StopWaiter may start before the first snapshot following submission arrives.
-        if host not in data["hosts"] or data.get("received", {}).get(host, data["ts"]) < state["submitted_at"]:
+        if host not in data["hosts"] or data["requested"][host] < state["submitted_at"]:
             return True
     outbox = local.paths()[1] / "outbox"
     with local.lock(outbox / ".lock"):
@@ -322,11 +322,8 @@ def wait_actionable(session, project, timeout_s):
                 terminal_delivery(e, state, followed) == "notify" for e in events)}
             if finished:
                 client.snapshots(sorted(finished))
-                idle = capacity(project, session, local.cache()["hosts"])
-            elif tick:
-                idle = capacity(project, session, data["hosts"])
-            else:
-                idle = None
+                data = local.cache()
+            idle = capacity(project, session, local.recent_hosts(data)) if tick or finished else None
             with local.session(session, save=tick or bool(pages) or bool(state.get("deferred_terminals"))) as s:
                 if (session, os.getpid()) in _registered:
                     if not s["waiter"] or s["waiter"]["pid"] != os.getpid():

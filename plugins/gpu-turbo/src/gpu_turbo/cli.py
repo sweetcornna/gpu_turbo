@@ -134,12 +134,12 @@ def parser():
 
 
 def command(words):
-    if isinstance(words, str):
-        return words
-    if words[:1] == ["--"]:
-        words = words[1:]
-    check(words, "missing command after --")
-    return words[0] if len(words) == 1 else shlex.join(words)
+    if not isinstance(words, str):
+        if words[:1] == ["--"]:
+            words = words[1:]
+        words = words[0] if len(words) == 1 else shlex.join(words)
+    check(words.strip(), "missing command after --")
+    return words
 
 
 def expand(value, index):
@@ -187,7 +187,7 @@ def job_spec(opt, ctx, client, index, group):
         check(mem_mib > 0, "--fixed-mem requires a positive size")
     job = dict(id=uid("j"), group=group, array_index=index, owner=ctx["owner"],
                name=opt.name or (cmd.split()[0] if cmd else "reserve"), project=opt.project or ctx["project"],
-               command=cmd, variants=chosen, kind="batch" if cmd else "reserve",
+               command=cmd, variants=chosen, kind="reserve" if opt.op == "reserve" else "batch",
                after=opt.after.split(",") if opt.after else [], priority=PRIORITY[opt.priority],
                tags=[opt.tag] if isinstance(opt.tag, str) else opt.tag, retries_oom=opt.retries_oom, enqueued_at=time.time(),
                res=dict(gpus=gpus, cpus=cpus, mem_mib=mem_mib,

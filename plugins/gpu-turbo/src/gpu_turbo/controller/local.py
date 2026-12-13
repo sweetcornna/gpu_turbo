@@ -204,14 +204,28 @@ def configured_hosts():
 
 def fleet_cache(data):
     hosts = configured_hosts()
-    for key in ("hosts", "received", "event_heads", "invalidated"):
+    for key in ("hosts", "received", "requested", "event_heads", "invalidated"):
         if key in data:
             data[key] = {h: v for h, v in data[key].items() if h in hosts}
     return data
 
 
 def load_cache(path):
-    return fleet_cache(read_json(path)) if path.exists() else dict(hosts={}, event_heads={}, ts=0)
+    data = fleet_cache(read_json(path)) if path.exists() else dict(hosts={}, event_heads={}, ts=0)
+    # Older caches only recorded the pump time or the arrival of each reply.
+    received = data.setdefault("received", {})
+    requested = data.setdefault("requested", {})
+    for h in data["hosts"]:
+        requested.setdefault(h, received.setdefault(h, data["ts"]))
+    return data
+
+
+def recent_hosts(data):
+    """Keep old job locations available without advertising stale capacity."""
+    cutoff = time.time() - 60
+    return {h: s for h, s in data["hosts"].items()
+            if data["received"][h] >= cutoff and
+            data["requested"][h] >= max(cutoff, data.get("invalidated", {}).get(h, 0))}
 
 
 def cache():
@@ -346,16 +360,22 @@ def update_snapshots(hosts, requested_at, heads=None):
     path = paths()[1] / "cache/fleet.json"
     with lock(path.with_suffix(".lock")):
         data = load_cache(path)
+        invalidated = data.setdefault("invalidated", {})
         for h, snap in hosts.items():
-            # A status requested before cancel/release can arrive after its acknowledgement.
-            if "unreachable" not in snap and requested_at >= data.get("invalidated", {}).get(h, 0):
-                data["hosts"][h] = snap
-                data.setdefault("received", {})[h] = time.time()
+            # A slow response can arrive after a new poll, cancel or release.
+            if requested_at < max(data["requested"].get(h, 0), invalidated.get(h, 0)):
+                continue
+            if "unreachable" in snap:
+                invalidated[h] = requested_at
+                continue
+            data["hosts"][h] = snap
+            data["requested"][h] = requested_at
+            data["received"][h] = time.time()
         if heads is not None:
             data["event_heads"].update(heads)
             data["ts"] = time.time()
         atomic(path, fleet_cache(data))
-        return data["hosts"]
+        return recent_hosts(data)
 
 
 def finish_cached_jobs(host, ids, state):
