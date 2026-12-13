@@ -32,7 +32,9 @@ class OutputTests(ControllerFixture):
         self.assertIn("未建档机器", self.call("capacity", as_json=False))
         jid = self.call("submit", "-H", "a", "--gpus", "0", "--", "true")["jobs"][0]["id"]
         cache = local.cache()
-        cache["ts"] = 0
+        # Expire the host snapshots only. An overdue fleet pump would start
+        # a separate CLI process outside the simulated transport.
+        cache["ts"] = time.time()
         cache["received"] = {"a": 0, "b": 0}
         local.save_cache(cache)
         self.t.calls.clear()

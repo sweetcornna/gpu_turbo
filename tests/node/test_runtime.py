@@ -662,7 +662,9 @@ class RuntimeTests(unittest.TestCase):
             result = kernel.schedule(status, status, status["policy"], j["arrived_at"] + age)
             self.assertEqual([g["job"] for g in result["grants"]], grants)
 
-    def test_missing_card_at_run_exit(self):
+    # The retry should depend only on card recovery, even on a busy test host.
+    @patch.object(kernel, "cpu_sample", return_value=dict(ncores=8, busy=0, busy_ema=0))
+    def test_missing_card_at_run_exit(self, _sample):
         j = self.spec("victim", "echo CUDA_ERROR_OUT_OF_MEMORY; exit 1", retries_oom=1, run_ids=["r1", "r2"])
         status = self.prepared([j])
         saved = store.leases(self.db)
