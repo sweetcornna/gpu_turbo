@@ -322,7 +322,7 @@ GPU_TURBO_MPS=0|1                 # 本次是否走主机的每卡 MPS（§8.5�
 `ssh <alias> python3 ~/.local/share/gpu-turbo/gpu_turbo.pyz node rpc` 从标准输入读取一个请求，向标准输出写一个响应。下方依次示意查询请求、成功响应和协议版本错误响应。
 
 ```jsonl
-{"v": 1, "op": "events", "args": {"cursor": 40}, "client": {"version": "0.2.22"}}
+{"v": 1, "op": "events", "args": {"cursor": 40}, "client": {"version": "0.2.23"}}
 {"ok": true, "result": {"events": [], "cursor": 40}}
 {"ok": false, "error": {"code": "version_mismatch", "message": "…"}}
 ```
@@ -364,7 +364,7 @@ gtb 默认让多个任务共卡，但不同进程在同一张卡上是分时运�
 
 - **谁走 MPS**：主机 `mps: true`，且任务是单卡、非 `--exclusive`、没有 `--no-mps`。多卡任务不走（一个 MPS server 跨多卡、NCCL / CUDA IPC 在 MPS 下的行为尚未验证），`--exclusive` 整卡独占也不需要。CPU 任务不涉及。
 - **起停**：派发时如果这张卡的 control daemon 没在应答，就在 `<mps_dir>/<UUID 前 8 位>/{pipe,log}` 下用 `nvidia-cuda-mps-control -d` 起一个（`CUDA_VISIBLE_DEVICES=<UUID>`，环境同 daemon 的服务环境，不带任务的 nonce）。它的 `PATH` 补上 control 所在目录和 `/usr/sbin`、`/usr/bin`、`/usr/local/cuda/bin`：control daemon 按 `PATH` 找 `nvidia-cuda-mps-server`，Debian 把它装在普通用户 `PATH` 之外的 `/usr/sbin`，找不到时 server 一起就以 1 退出、不留日志，所有客户端报 CUDA error 805。卡上没有未结束的 MPS run 满 `mps_idle_stop_s`（默认 600 s）后发 `quit`；`quit` 会等残留客户端退出。主机关掉 `mps` 后，空闲的 control daemon 在下一轮停掉。control daemon 独立于 daemon 存活：daemon 升级、重启后按 pipe 目录收养已在跑的那个，不重起；`fleet uninstall` 会让它们全部 `quit`。
-- **起不来就不用**：找不到 `nvidia-cuda-mps-control` 或 `nvidia-cuda-mps-server`、启动失败或 5 s 内不应答 → 这次 run 改回普通方式启动（去掉 MPS 变量，`CUDA_VISIBLE_DEVICES` 换回物理编号，`GPU_TURBO_MPS=0`），并发一条 `mps.unavailable` 事件（含原因）。已经写出 `launch.json` 的 run（重新拉起 supervisor 的情形）不改启动方式。
+- **起不来就不用**：找不到 `nvidia-cuda-mps-control` 或 `nvidia-cuda-mps-server`、启动失败或 5 s 内不应答，或者（0.2.23）这张卡需要新起 MPS server、本机驱动把 server 的共享内存放在 `/dev/shm`、而 `/dev/shm` 余量不足 64 MiB → 这次 run 改回普通方式启动（去掉 MPS 变量，`CUDA_VISIBLE_DEVICES` 换回物理编号，`GPU_TURBO_MPS=0`），并发一条 `mps.unavailable` 事件（含原因）。已经写出 `launch.json` 的 run（重新拉起 supervisor 的情形）不改启动方式。`/dev/shm` 一条的来历：UCloud 4090 的 550 驱动给每个 MPS server 在 `/dev/shm` 建一个 4 KiB 的命名区域，`/dev/shm` 写满时 server 刚起就退出，control daemon 反复重起，客户端一律报 CUDA error 805（12-14 4090x4 实测）；580、595 驱动用匿名共享内存，不受影响。驱动用哪种，从各卡 `server.log` 最后记下的那种区域判断，查不到时按命名区域处理；卡上已有 server 在服务时，新客户端直接接入，不检查。
 - **显存上限。** 主机开启 `mps_mem_limit`（默认 false）、且任务填写了 `--vram` 或 `--fixed-vram` 时，GTB 设置 `CUDA_MPS_PINNED_DEVICE_MEM_LIMIT=0=<reserved_mib>M`，客户端超出即 CUDA OOM（按 §6.5 处理）。上限包括客户端自己的 CUDA context（实测约 200–500 MiB），与 nvidia-smi 按进程记的口径一致。MPS 上限在启动时定下，后续调度预留变化只影响共卡记账。
 - **前提**：卡的 compute mode 是 Default（不是 Exclusive Process）；同一张卡上本账号以外的进程、别人的 MPS 不受影响，实测可以共存。
 - **取消与结束（0.2.22）**：NVIDIA 不支持在 MPS 客户端还有 GPU 工作时用信号结束它，server 可能因此进入致命错误，把同卡所有客户端一起结束。3090、l40 上出现过 5 次：取消一个任务，同卡别的项目跑了 10 多小时的任务随之报 CUDA 错误退出。所以 supervisor 每次发信号前，先找出本 run 进程树里会被这个信号直接杀死的进程：SIGKILL 是全部进程；SIGTERM 是没有捕获、也没有忽略它的进程。再经该卡的 control daemon 查 `get_server_list` / `get_client_list`，对其中属于这些进程的客户端调用 `terminate_client <server> <client>`。该客户端之后的 CUDA 调用报 `cudaErrorMpsClientTerminated`，随后照常发信号；同卡其他客户端不受影响。自己处理 SIGTERM 的进程不受这一步影响，仍可在宽限期内存检查点、正常退出；宽限期满仍在的进程，在 SIGKILL 前再处理一次。每个进程只查一次，结果追加到 `runs/<rid>/terminate.json`（信号、查过的进程数、每个 server 的客户端数、已结束和失败的客户端）。查询或终止失败只记录，信号照发。supervisor 已死、用户显式 cancel 的 orphaned run 由 daemon 按同样规则处理，对象是核对过 nonce 的遗留进程。已在跑的 run 仍由启动时的 supervisor 代码管理，升级后启动的 run 才会这样结束。
@@ -592,7 +592,7 @@ hook 的行为（三家同一套逻辑，输入输出格式由 `--host` 适配�
 
 ```json
 {
-  "host": "l40", "ts": 1796462400.0, "boot_id": "…", "version": "0.2.22", "daemon_alive": true,
+  "host": "l40", "ts": 1796462400.0, "boot_id": "…", "version": "0.2.23", "daemon_alive": true,
   "policy": {"cpu_reserve": 2, "mem_reserve_mib": 8192, "clean_threshold_mib": 1536, "vram_margin_mib": 512},
   "gpus": [{
     "index": 0, "uuid": "GPU-…", "name": "NVIDIA L40",

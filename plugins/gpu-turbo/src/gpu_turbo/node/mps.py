@@ -18,6 +18,11 @@ SERVER = "nvidia-cuda-mps-server"
 # daemon finds the server on its PATH, and a server it cannot exec dies before writing any log.
 SEARCH = ("/usr/sbin", "/usr/bin", "/usr/local/cuda/bin")
 PIPE_ENV = b"CUDA_MPS_PIPE_DIRECTORY="
+# Some drivers (550 on the UCloud 4090s) give each MPS server a small named region in /dev/shm; others
+# (580, 595) use an anonymous one. With /dev/shm full, such a server dies right after it starts and every
+# client fails with CUDA error 805 ("MPS client failed to connect").
+SHM = "/dev/shm"
+SHM_MIN_MIB = 64
 
 
 class Unavailable(Exception):
@@ -146,12 +151,56 @@ def alive(home, p, uuid):
         return False
 
 
+def named_shm(home, p):
+    """Whether this host's MPS servers keep their region in /dev/shm, from the servers' own logs (the last
+    region each log records). Unknown counts as yes."""
+    seen = set()
+    for log in root(home, p).glob("*/log/server.log"):
+        try:
+            with open(log, "rb") as f:
+                f.seek(max(0, os.fstat(f.fileno()).st_size - 65536))
+                tail = f.read()
+        except OSError:
+            continue
+        named, anonymous = tail.rfind(b"Created named shared memory"), tail.rfind(b"Created anonymous shared memory")
+        if named >= 0 or anonymous >= 0:
+            seen.add(named > anonymous)
+    return seen != {False}
+
+
+def shm_problem(home, p):
+    """Why a new MPS server could not start here, or None."""
+    try:
+        st = os.statvfs(SHM)
+    except OSError:
+        return None
+    free = st.f_bavail * st.f_frsize // 2 ** 20
+    if free < int(os.environ.get("GPU_TURBO_SHM_MIN_MIB", SHM_MIN_MIB)) and named_shm(home, p):
+        return "%s has %d MiB free; this driver's MPS server needs room there (CUDA error 805)" % (SHM, free)
+    return None
+
+
+def serving(home, p, uuid):
+    """Whether the card's control daemon has a server up (a client then connects without a new one)."""
+    try:
+        return bool(numbers(send(home, p, uuid, "get_server_list").stdout))
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def start(home, p, uuid):
-    """Make sure the card's control daemon is running; raise Unavailable if it cannot be."""
+    """Make sure the card's control daemon is running and a server can serve it; raise Unavailable if not."""
     if str(uuid).startswith("NPU-") or p.get("accelerator") == "npu":
         raise Unavailable("CUDA MPS is not supported on NPU")
     if alive(home, p, uuid):
+        if not serving(home, p, uuid):
+            problem = shm_problem(home, p)
+            if problem:
+                raise Unavailable(problem)
         return False
+    problem = shm_problem(home, p)
+    if problem:
+        raise Unavailable(problem)
     d = folder(home, p, uuid)
     pipe, log = d / "pipe", d / "log"
     if len(str(pipe / "control")) > 100:

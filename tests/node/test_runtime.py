@@ -1102,6 +1102,34 @@ class RuntimeTests(unittest.TestCase):
         launch = json.loads(self.db.execute("SELECT launch FROM runs WHERE job_id='a'").fetchone()[0])
         self.assertNotIn("mps", launch)
 
+    def test_mps_skipped_when_dev_shm_is_full_for_a_named_shm_driver(self):
+        # 550 drivers keep each MPS server's region in /dev/shm: with it full the server dies at start and
+        # clients fail with error 805. The run then goes without MPS; a running server or an anonymous-shm
+        # driver needs no room there.
+        self.mps_on()
+        full = patch.dict(os.environ, GPU_TURBO_SHM_MIN_MIB=str(10 ** 12))
+        full.start()
+        self.addCleanup(full.stop)
+        self.submit(self.spec("a", "env > a.env"))
+        self.reaches("a", "succeeded")
+        self.assertEqual(self.environment("a.env")["GPU_TURBO_MPS"], "0")
+        data, = self.db.execute("SELECT data FROM events WHERE job='a' AND kind='mps.unavailable'").fetchone()
+        self.assertIn("/dev/shm has", json.loads(data)["reason"])
+        self.assertEqual(self.mps_calls("start"), [])
+        log = self.home / "mps/0/log"
+        log.mkdir(parents=True)
+        (log / "server.log").write_text("[x Server 1] Created named shared memory region /cuda.shm.1\n"
+                                        "[x Server 2] Created anonymous shared memory region mps.shm.0.2\n")
+        self.submit(self.spec("b", "env > b.env"))
+        self.reaches("b", "succeeded")
+        self.assertEqual(self.environment("b.env")["GPU_TURBO_MPS"], "1")
+        # A server already up serves new clients without a new region.
+        (log / "server.log").write_text("[x Server 3] Created named shared memory region /cuda.shm.3\n")
+        self.submit(self.spec("c", "env > c.env"))
+        self.reaches("c", "succeeded")
+        self.assertEqual(self.environment("c.env")["GPU_TURBO_MPS"], "1")
+        self.assertEqual(len(self.mps_calls("start")), 1)
+
     def test_mps_daemon_is_adopted_after_restart_and_stopped_when_idle(self):
         self.mps_on()
         self.submit(self.spec("a", ":"))

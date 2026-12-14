@@ -11,7 +11,7 @@ import sys
 import tempfile
 import time
 
-VERSION = "0.2.22"
+VERSION = "0.2.23"
 WATCH_BATCH = 256
 WATCH_SECONDS = 5
 LOG_CHUNK = 65536
@@ -234,4 +234,4 @@ def service_env():
     return {k: v for k, v in os.environ.items()
             if not k.startswith("GPU_TURBO_") or k in ("GPU_TURBO_HOME", "GPU_TURBO_NVIDIA_SMI",
                                                        "GPU_TURBO_NPU_SMI", "GPU_TURBO_ACCELERATOR",
-                                                       "GPU_TURBO_MPS_CONTROL")}
+                                                       "GPU_TURBO_MPS_CONTROL", "GPU_TURBO_SHM_MIN_MIB")}
