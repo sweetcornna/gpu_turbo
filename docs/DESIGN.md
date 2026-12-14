@@ -61,7 +61,7 @@
   `memory.free` 取驱动实报值（不是 total − used，驱动自己还保留几百 MiB）；容量每卡实时读，不按型号写死。
 - **I3 只会多算**：归不到 lease 的显存都已经体现在 `memory.free` 里，同时该 lease 的 `observed` 记 0，预留全额再扣一次。探测顺序固定为“进程 → 整卡 → 进程”，每个进程的 `observed` 取前后两次读数的较小值：进程在两次读数之间无论是增长还是释放，都不会让可用量被高估。
 - **I4 绝不碰不是自己起的进程**：supervisor 只向**自己的直接子进程**发信号（它是 subreaper，孤儿子孙会过继给它，逐轮收割）。supervisor 已死时，只在用户显式 cancel 时处理遗留进程，由 daemon 执行（daemon 唯一会发信号的路径）：经 pidfd 打开 → 核对 environ 中本次 run 的 nonce → `pidfd_send_signal`；拿不到 pidfd 就只报告不杀。rpc 进程从不发信号。同 uid 不等于归属（`ucloud`、`me` 是多人共用账号）。
-- **I5 主机策略**：`gpus_allowed` 之外的卡永不授予（l40 的 GPU3）；干净卡至少留 `reserve_empty` 张，只有任务等待超过 `reserve_patience_s` 才可动用（3090 的 2 张）；优先级不能绕过保留；大文件目录用主机策略给出的 `scratch`（4090x4 只用 `/dev/shm`）。宿主机本地的 `local.json` 可以再限制同时持有 gtb 租约的卡数（见 §主机策略末段）。
+- **I5 主机策略**：`gpus_allowed` 之外的卡永不授予（l40 的 GPU3）；干净卡至少留 `reserve_empty` 张，只有任务等待超过 `reserve_patience_s` 才可动用（3090 的 2 张）；优先级不能绕过保留；大文件目录用主机策略给出的 `scratch`（4090x4 只用 `/dev/shm`）。宿主机本地的 `local.json` 可以再限制同时持有 gtb 租约的卡数，或替换推送来的 `gpus_allowed`（见 §主机策略末段）。
 - **I6 写操作幂等**：每个写 RPC 带客户端生成的 `req_id`，宿主机按 `req_id` 去重并重放原结果。任务 id、run id 由客户端生成。首次投递前把完整请求（含 `req_id` 与目标机器）写进本地 outbox，确认后删除；重试只发往同一台机器。宿主机上 id 已存在的 submit 一律是 duplicate。
 - **I7 lease 一定会结束**：run 的进程全部消失、显式释放、认领超时三者之一。supervisor 死了而进程还在 → orphaned，继续记账直到进程消失。
 - **I8 任务不丢**：被接受的任务要么处于可见的非终态，要么进入终态；事件至少投递一次。
@@ -322,7 +322,7 @@ GPU_TURBO_MPS=0|1                 # 本次是否走主机的每卡 MPS（§8.5�
 `ssh <alias> python3 ~/.local/share/gpu-turbo/gpu_turbo.pyz node rpc` 从标准输入读取一个请求，向标准输出写一个响应。下方依次示意查询请求、成功响应和协议版本错误响应。
 
 ```jsonl
-{"v": 1, "op": "events", "args": {"cursor": 40}, "client": {"version": "0.2.20"}}
+{"v": 1, "op": "events", "args": {"cursor": 40}, "client": {"version": "0.2.21"}}
 {"ok": true, "result": {"events": [], "cursor": 40}}
 {"ok": false, "error": {"code": "version_mismatch", "message": "…"}}
 ```
@@ -405,6 +405,8 @@ gtb 默认让多个任务共卡，但不同进程在同一张卡上是分时运�
 `gtb fleet init` 生成这份默认值。`clean_threshold_mib` 按机器设：l40 每张卡常驻别人约 1 GiB 的空闲 Jupyter 上下文，所以放宽到 1536；其他机器上 1.4 GiB 的进程是真在用，不能算干净。主机策略随部署推到宿主机（`policy.json`），daemon 自给自足。`mem_limit_mib`（默认 null）给本机 gtb 任务的内存总量设软上限：按 §6.3 的 `managed_mib` 记账，超过上限的任务排队并给出原因；它只限制排布，不杀进程。每卡 MPS 的四个字段（`mps`、`mps_idle_stop_s`、`mps_mem_limit`、`mps_dir`）见 §8.5；开启 `mps` 的主机上 `gtb fleet doctor` 还检查能否找到 `nvidia-cuda-mps-control` 和 `nvidia-cuda-mps-server`。这四个字段取默认值时不计入 policy hash，所以 0.2.11 的 controller 仍能与保持默认值的新宿主机配合（MPS 照常开启）；要把某台主机设成非默认值（如 `mps: false`），controller 须是 0.2.12 及以上。
 
 宿主机本地限制（0.2.20 起）：`~/.local/state/gpu-turbo/local.json` 可写 `{"gpu_cap": 6, "gpu_cap_prefer": [4, 5]}`。`gpu_cap` 是同时持有 gtb 租约的卡数上限，卡号不固定：未到上限时只开干净卡，不挤到有外部进程的卡上；同一轮里的多卡任务、范围请求和饥饿腾卡都计入。超过上限时（例如刚写入上限），先按 `gpu_cap_prefer` 的顺序、再按卡号保留卡，其余持有租约的卡不再授予，任务自然结束后退出。排队原因写明 `N-card cap reached` 或 `over the N-card cap, draining`，`status` 中这些卡标 `capped` 且 `allowed` 为 false。这两个字段不写进 `policy.json`、不计入 policy hash，任何 controller 推送策略都不会改动它们，所以主机所有者可以单方面设定；daemon 每轮重读，改动几秒内生效。文件无法解析或字段非法时按 `gpu_cap: 0` 处理并在策略中给出 `local_error`，即停止开新卡而不是放开上限；删除文件即取消上限。用临时文件加 `mv` 原子替换。
+
+0.2.21 起 `local.json` 还可写 `gpus_allowed`（`null` 表示全部卡，或卡号列表），在本机替换推送来的卡号集合，例如 `{"gpu_cap": 3, "gpus_allowed": null}` 表示任意 3 张、不固定卡号。推送来的值仍原样写进 `policy.json`、仍决定 policy hash，生效策略中另以 `pushed_gpus_allowed` 给出；controller 之后再推送也只改这个推送值，本地值继续生效。非法值同样按 `gpu_cap: 0` 加 `local_error` 处理，此时推送来的 `gpus_allowed` 照常生效。
 
 ### 9.2 项目档案 `.gpu-turbo.json`（仓库根）
 
@@ -589,7 +591,7 @@ hook 的行为（三家同一套逻辑，输入输出格式由 `--host` 适配�
 
 ```json
 {
-  "host": "l40", "ts": 1796462400.0, "boot_id": "…", "version": "0.2.20", "daemon_alive": true,
+  "host": "l40", "ts": 1796462400.0, "boot_id": "…", "version": "0.2.21", "daemon_alive": true,
   "policy": {"cpu_reserve": 2, "mem_reserve_mib": 8192, "clean_threshold_mib": 1536, "vram_margin_mib": 512},
   "gpus": [{
     "index": 0, "uuid": "GPU-…", "name": "NVIDIA L40",

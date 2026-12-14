@@ -11,7 +11,7 @@ import sys
 import tempfile
 import time
 
-VERSION = "0.2.20"
+VERSION = "0.2.21"
 WATCH_BATCH = 256
 WATCH_SECONDS = 5
 LOG_CHUNK = 65536
@@ -117,8 +117,12 @@ def policy(home, overrides):
 
 
 # Node-local limits from <home>/local.json. Controllers never push or hash them, so a host owner can
-# set them without every controller agreeing on a new policy.
+# set them without every controller agreeing on a new policy. A local `gpus_allowed` replaces the pushed
+# card set; the pushed one is kept under PUSHED_GPUS so the hash and policy.json still match controllers.
 LOCAL_KEYS = ("gpu_cap", "gpu_cap_prefer")
+LOCAL_FILE_KEYS = LOCAL_KEYS + ("gpus_allowed",)
+PUSHED_GPUS = "pushed_gpus_allowed"
+NOT_PUSHED = LOCAL_KEYS + ("local_error", PUSHED_GPUS)
 
 
 def local_limits(home):
@@ -135,14 +139,36 @@ def local_limits(home):
     result = {}
     cap = data.get("gpu_cap") if isinstance(data, dict) else None
     prefer = data.get("gpu_cap_prefer", []) if isinstance(data, dict) else None
-    if not isinstance(data, dict) or set(data) - set(LOCAL_KEYS):
+    if not isinstance(data, dict) or set(data) - set(LOCAL_FILE_KEYS):
         return broken("unknown fields in local.json")
+    if "gpus_allowed" in data:
+        cards = data["gpus_allowed"]
+        if not (cards is None or isinstance(cards, list) and all(type(i) is int and i >= 0 for i in cards)):
+            return broken("invalid gpus_allowed")
+        result["gpus_allowed"] = cards
     if cap is not None:
         if type(cap) is not int or cap < 0:
             return broken("invalid gpu_cap")
         if not (isinstance(prefer, list) and all(type(i) is int and i >= 0 for i in prefer)):
             return broken("invalid gpu_cap_prefer")
-        result = dict(gpu_cap=cap, gpu_cap_prefer=prefer)
+        result.update(gpu_cap=cap, gpu_cap_prefer=prefer)
+    return result
+
+
+def apply_local(p, local):
+    """The effective policy: the pushed one with node-local limits on top."""
+    result = dict(p, **{k: v for k, v in local.items() if k != "gpus_allowed"})
+    if "gpus_allowed" in local:
+        result[PUSHED_GPUS] = p["gpus_allowed"]
+        result["gpus_allowed"] = local["gpus_allowed"]
+    return result
+
+
+def pushed(p):
+    """The policy as controllers pushed it, without node-local limits."""
+    result = {k: v for k, v in p.items() if k not in NOT_PUSHED}
+    if PUSHED_GPUS in p:
+        result["gpus_allowed"] = p[PUSHED_GPUS]
     return result
 
 
@@ -152,8 +178,7 @@ HASH_OPTIONAL = ("mps", "mps_idle_stop_s", "mps_mem_limit", "mps_dir")
 
 
 def policy_hash(p):
-    p = {k: v for k, v in p.items()
-         if k not in LOCAL_KEYS + ("local_error",) and not (k in HASH_OPTIONAL and v == DEFAULTS[k])}
+    p = {k: v for k, v in pushed(p).items() if not (k in HASH_OPTIONAL and v == DEFAULTS[k])}
     return hashlib.sha256(json.dumps(p, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 

@@ -1169,6 +1169,29 @@ class RuntimeTests(unittest.TestCase):
             self.assertIn("local_error", p)
             self.assertEqual(policy_hash(p), changed["policy_hash"])
 
+    def test_local_gpus_allowed_replaces_the_pushed_card_set(self):
+        self.gpus([0, 0, 0])
+        first = self.call("set_policy", policy=dict(self.settings, gpus_allowed=[0]))
+        self.until(lambda: read_json(self.home / "policy.json").get("gpus_allowed") == [0])
+        self.assertEqual([c["allowed"] for c in self.call("status")["gpus"]], [True, False, False])
+        atomic(self.home / "local.json", dict(gpus_allowed=None, gpu_cap=2))
+        self.assertEqual(self.call("hello")["policy_hash"], first["policy_hash"])
+        p = store.effective(self.db, self.home)
+        self.assertEqual((p["gpus_allowed"], p["pushed_gpus_allowed"], p["gpu_cap"]), (None, [0], 2))
+        self.assertEqual([c["allowed"] for c in self.call("status")["gpus"]], [True, True, True])
+        # A later push replaces only the pushed set; the local one still decides.
+        again = self.call("set_policy", policy=dict(self.settings, gpus_allowed=[1], reserve_empty=1))
+        self.until(lambda: read_json(self.home / "policy.json").get("gpus_allowed") == [1])
+        self.assertNotIn("pushed_gpus_allowed", read_json(self.home / "policy.json"))
+        self.assertEqual(self.call("hello")["policy_hash"], again["policy_hash"])
+        self.assertEqual([c["allowed"] for c in self.call("status")["gpus"]], [True, True, True])
+        atomic(self.home / "local.json", dict(gpus_allowed=[2]))
+        self.assertEqual([c["allowed"] for c in self.call("status")["gpus"]], [False, False, True])
+        atomic(self.home / "local.json", dict(gpus_allowed="all"))
+        p = store.effective(self.db, self.home)
+        self.assertEqual((p["gpu_cap"], p["gpus_allowed"]), (0, [1]))
+        self.assertEqual(policy_hash(p), again["policy_hash"])
+
     def test_mem_limit_policy_field(self):
         self.assertIsNone(policy(self.home, {})["mem_limit_mib"])
         self.assertEqual(policy(self.home, dict(mem_limit_mib=358400))["mem_limit_mib"], 358400)
