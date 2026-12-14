@@ -233,6 +233,15 @@ def reconcile_run(db, home, status, raw, nonces, j, r, seen, utils, now):
                 store.save(db, j)
             errors = {}
             sig = signal.SIGKILL if now - j["orphan_cancel_at"] >= p["term_grace_s"] else signal.SIGTERM
+            spec = json.loads(r["launch"])
+            if spec.get("mps"):
+                # As the supervisor does: end MPS GPU work before the signal (mps.terminate).
+                checked = set(j.get("mps_checked", []))
+                pids = {pid for pid in orphans if pid not in checked and mps.dies_from(pid, sig)}
+                if pids:
+                    mps.note(folder, mps.terminate(mps.pipe_env(spec["env"]), pids, sig, timeout=5))
+                    j["mps_checked"] = sorted(checked | pids)
+                    store.save(db, j)
             for pid in orphans:
                 error = orphan_signal(pid, r["nonce"], sig)
                 if error:

@@ -1140,6 +1140,76 @@ class RuntimeTests(unittest.TestCase):
         card = self.call("status")["gpus"][0]
         self.assertEqual((card["mps"], card["external_mib"], card["external"]), (True, 0, []))
 
+    def mps_clients(self):
+        """A job with three fake MPS clients: `plain` dies from SIGTERM, `caught` exits from its own
+        SIGTERM handler, `ignored` ignores SIGTERM and needs SIGKILL."""
+        py = shlex.quote(sys.executable)
+        catch = ("import os,signal,sys,time; signal.signal(signal.SIGTERM, lambda *a: sys.exit(0)); "
+                 "open('caught','w').write(str(os.getpid())); time.sleep(120)")
+        ignore = ("import os,signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                  "open('ignored','w').write(str(os.getpid())); time.sleep(120)")
+        return "\n".join(["export FAKE_MPS_CLIENT=1", "sleep 120 & echo $! > plain",
+                          "%s -c %s &" % (py, shlex.quote(catch)), "%s -c %s &" % (py, shlex.quote(ignore)),
+                          "unset FAKE_MPS_CLIENT", "while [ ! -f finish ]; do sleep .05; done"])
+
+    def client_pids(self, *names):
+        self.until(lambda: all((self.home / f).exists() and (self.home / f).read_text().strip() for f in names))
+        return [int((self.home / f).read_text()) for f in names]
+
+    def decoy_client(self):
+        """An MPS client of another run on the same card."""
+        env = dict(os.environ, FAKE_MPS_CLIENT="1", CUDA_MPS_PIPE_DIRECTORY=str(self.home / "mps/0/pipe"))
+        decoy = subprocess.Popen(["sleep", "120"], env=env)
+        self.children.append(decoy)
+        self.addCleanup(lambda: decoy.terminate() if decoy.poll() is None else None)
+        return decoy
+
+    def test_mps_cancel_ends_gpu_work_before_the_signal_that_kills(self):
+        # Killing an MPS client with GPU work in flight can fault the server and end every client on the
+        # card; terminate_client first ends the work safely. Clients of other runs are left alone.
+        self.mps_on(term_grace_s=2)
+        self.submit(self.spec("a", self.mps_clients()))
+        plain, caught, ignored = self.client_pids("plain", "caught", "ignored")
+        decoy = self.decoy_client()
+        self.call("cancel", id="a")
+        self.reaches("a", "cancelled")
+        records = read_json(self.home / "runs/a-1/terminate.json")
+        # plain: before SIGTERM. caught: never, its handler exits normally. ignored: before SIGKILL.
+        self.assertEqual([(r["signal"], r["terminated"]) for r in records if r["terminated"]],
+                         [(signal.SIGTERM, [plain]), (signal.SIGKILL, [ignored])])
+        self.assertEqual(sorted(c["client"] for c in self.mps_calls("terminate")), sorted([plain, ignored]))
+        self.assertTrue(all(not r["failed"] and "error" not in r for r in records))
+        self.assertTrue(all(not Path("/proc", str(pid)).exists() for pid in (plain, caught, ignored)))
+        self.assertIsNone(decoy.poll())
+
+    def test_mps_orphan_cancel_ends_gpu_work_first(self):
+        self.mps_on()
+        cmd = "export FAKE_MPS_CLIENT=1; sleep 120 & echo $! > plain; unset FAKE_MPS_CLIENT; " \
+              "trap '' TERM; while [ ! -f finish ]; do sleep .05; done"
+        self.submit(self.spec("a", cmd))
+        plain, = self.client_pids("plain")
+        decoy = self.decoy_client()
+        os.kill(read_json(self.home / "runs/a-1/started.json")["pid"], signal.SIGKILL)
+        self.reaches("a", "orphaned")
+        self.call("cancel", id="a")
+        self.reaches("a", "lost")
+        records = read_json(self.home / "runs/a-1/terminate.json")
+        self.assertEqual([(r["signal"], r["terminated"]) for r in records if r["terminated"]],
+                         [(signal.SIGTERM, [plain])])
+        self.assertEqual([c["client"] for c in self.mps_calls("terminate")], [plain])
+        self.assertFalse(Path("/proc", str(plain)).exists())
+        self.assertIsNone(decoy.poll())
+
+    def test_mps_terminate_records_failures_and_never_raises(self):
+        from gpu_turbo.node import mps
+        with patch.dict(os.environ, GPU_TURBO_MPS_CONTROL="/nonexistent/control"):
+            record = mps.terminate(dict(CUDA_MPS_PIPE_DIRECTORY=str(self.home)), {1}, signal.SIGTERM)
+        self.assertEqual((record["terminated"], record["checked"]), ([], 1))
+        self.assertIn("error", record)
+        self.assertEqual(mps.numbers("Server 99 not found\n12\n 34 \n"), [12, 34])
+        self.assertTrue(mps.dies_from(os.getpid(), signal.SIGKILL))
+        self.assertFalse(mps.dies_from(2 ** 22 + 7, signal.SIGTERM))  # no such process
+
     def test_mps_fields_at_defaults_keep_the_old_policy_hash(self):
         p = policy(self.home, dict(mem_limit_mib=1024, reserve_empty=2))
         old = {k: v for k, v in p.items() if k not in ("mps", "mps_idle_stop_s", "mps_mem_limit", "mps_dir")}

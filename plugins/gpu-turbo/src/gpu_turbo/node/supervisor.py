@@ -5,6 +5,7 @@ from pathlib import Path
 import signal
 import time
 
+from . import mps
 from .common import acquire, atomic, read_json
 from .probe import nonce_of
 
@@ -39,6 +40,37 @@ def signal_children(sig, sent):
             sent[child] = sig
         except ProcessLookupError:
             continue
+
+
+def descendants():
+    """Every process below the supervisor. Orphans of the run are reparented to it (it is their
+    subreaper), so the tree holds the whole run."""
+    found, todo = set(), [os.getpid()]
+    while todo:
+        pid = todo.pop()
+        try:
+            tasks = os.listdir("/proc/%d/task" % pid)
+        except OSError:
+            continue
+        for tid in tasks:
+            try:
+                kids = Path("/proc/%d/task/%s/children" % (pid, tid)).read_text().split()
+            except OSError:
+                continue
+            for kid in map(int, kids):
+                if kid not in found:
+                    found.add(kid)
+                    todo.append(kid)
+    return found
+
+
+def end_gpu_work(folder, spec, sig, checked):
+    """Before `sig` goes out: end the MPS GPU work of the run's processes it would kill (mps.terminate).
+    Each process is looked at once; one that handles SIGTERM is looked at again before SIGKILL."""
+    pids = {pid for pid in descendants() if pid not in checked and mps.dies_from(pid, sig)}
+    if pids:
+        checked |= pids
+        mps.note(folder, mps.terminate(mps.pipe_env(spec["env"]), pids, sig))
 
 
 def child(spec, env):
@@ -88,7 +120,7 @@ def supervise(home, rid):
         with os.fdopen(read_error) as pipe:
             startup_error = pipe.read() or None
         code = reason = deadline = None
-        sent = {}
+        sent, checked = {}, set()
         while True:
             try:
                 while True:
@@ -103,10 +135,11 @@ def supervise(home, rid):
             if reason is None and cancel.exists():
                 reason = read_json(cancel)["reason"]
             if code is not None or reason is not None:
-                now = time.monotonic()
-                sig = signal.SIGKILL if deadline is not None and now >= deadline else signal.SIGTERM
+                sig = signal.SIGKILL if deadline is not None and time.monotonic() >= deadline else signal.SIGTERM
+                if spec.get("mps"):
+                    end_gpu_work(folder, spec, sig, checked)
                 if deadline is None:
-                    deadline = now + spec["term_grace_s"]
+                    deadline = time.monotonic() + spec["term_grace_s"]
                 signal_children(sig, sent)
             time.sleep(0.5)
         atomic(folder / "exit.json", dict(ts=time.time(), exit_code=code, reason=reason or startup_error,

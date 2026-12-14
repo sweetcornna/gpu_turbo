@@ -208,7 +208,7 @@ run 非零退出且日志尾部 64 KB 命中 **CUDA 显存** OOM 特征（如 `C
 - reserve：没有活跃 run 且距 `max(granted_at, 上一个 run 结束)` 超过 `claim_ttl_s` → `expired`。
 - 每进程 GPU 利用率 <3% 持续 `idle_warn_s`（900）→ `job.idle` 事件（利用率未知的进程不判定）。任务设了 `idle_timeout_s` 则到时终止（没有默认值）。orphaned 的 run 不自动终止，只响应显式 cancel。
 - `time_limit_s` 到期 → 终止，状态 `timeout`。
-- 终止的做法只有一种：daemon 在 run 目录写 `cancel` 文件（含原因），supervisor 轮询到后对直接子进程 SIGTERM，宽限 30 s 后 SIGKILL。
+- 终止的做法只有一种：daemon 在 run 目录写 `cancel` 文件（含原因），supervisor 轮询到后对直接子进程 SIGTERM，宽限 30 s 后 SIGKILL。走 MPS 的 run 在信号之前先结束 GPU 工作，见 §8.5“取消与结束”。
 
 ### 6.7 账本（记卡）
 
@@ -322,7 +322,7 @@ GPU_TURBO_MPS=0|1                 # 本次是否走主机的每卡 MPS（§8.5�
 `ssh <alias> python3 ~/.local/share/gpu-turbo/gpu_turbo.pyz node rpc` 从标准输入读取一个请求，向标准输出写一个响应。下方依次示意查询请求、成功响应和协议版本错误响应。
 
 ```jsonl
-{"v": 1, "op": "events", "args": {"cursor": 40}, "client": {"version": "0.2.21"}}
+{"v": 1, "op": "events", "args": {"cursor": 40}, "client": {"version": "0.2.22"}}
 {"ok": true, "result": {"events": [], "cursor": 40}}
 {"ok": false, "error": {"code": "version_mismatch", "message": "…"}}
 ```
@@ -367,6 +367,7 @@ gtb 默认让多个任务共卡，但不同进程在同一张卡上是分时运�
 - **起不来就不用**：找不到 `nvidia-cuda-mps-control` 或 `nvidia-cuda-mps-server`、启动失败或 5 s 内不应答 → 这次 run 改回普通方式启动（去掉 MPS 变量，`CUDA_VISIBLE_DEVICES` 换回物理编号，`GPU_TURBO_MPS=0`），并发一条 `mps.unavailable` 事件（含原因）。已经写出 `launch.json` 的 run（重新拉起 supervisor 的情形）不改启动方式。
 - **显存上限。** 主机开启 `mps_mem_limit`（默认 false）、且任务填写了 `--vram` 或 `--fixed-vram` 时，GTB 设置 `CUDA_MPS_PINNED_DEVICE_MEM_LIMIT=0=<reserved_mib>M`，客户端超出即 CUDA OOM（按 §6.5 处理）。上限包括客户端自己的 CUDA context（实测约 200–500 MiB），与 nvidia-smi 按进程记的口径一致。MPS 上限在启动时定下，后续调度预留变化只影响共卡记账。
 - **前提**：卡的 compute mode 是 Default（不是 Exclusive Process）；同一张卡上本账号以外的进程、别人的 MPS 不受影响，实测可以共存。
+- **取消与结束（0.2.22）**：NVIDIA 不支持在 MPS 客户端还有 GPU 工作时用信号结束它，server 可能因此进入致命错误，把同卡所有客户端一起结束。3090、l40 上出现过 5 次：取消一个任务，同卡别的项目跑了 10 多小时的任务随之报 CUDA 错误退出。所以 supervisor 每次发信号前，先找出本 run 进程树里会被这个信号直接杀死的进程：SIGKILL 是全部进程；SIGTERM 是没有捕获、也没有忽略它的进程。再经该卡的 control daemon 查 `get_server_list` / `get_client_list`，对其中属于这些进程的客户端调用 `terminate_client <server> <client>`。该客户端之后的 CUDA 调用报 `cudaErrorMpsClientTerminated`，随后照常发信号；同卡其他客户端不受影响。自己处理 SIGTERM 的进程不受这一步影响，仍可在宽限期内存检查点、正常退出；宽限期满仍在的进程，在 SIGKILL 前再处理一次。每个进程只查一次，结果追加到 `runs/<rid>/terminate.json`（信号、查过的进程数、每个 server 的客户端数、已结束和失败的客户端）。查询或终止失败只记录，信号照发。supervisor 已死、用户显式 cancel 的 orphaned run 由 daemon 按同样规则处理，对象是核对过 nonce 的遗留进程。已在跑的 run 仍由启动时的 supervisor 代码管理，升级后启动的 run 才会这样结束。
 - **观测**：`gtb status` 在开着 MPS 的卡和走 MPS 的 lease 后面标 `mps`；快照字段见附录 A.1。
 
 | 主机策略 | 默认 | 含义 |
@@ -581,7 +582,7 @@ hook 的行为（三家同一套逻辑，输入输出格式由 `--host` 适配�
 - 任务用空环境 exec 子进程，同时 supervisor 又被杀：遗留进程认不出来，任务记 lost、lease 释放。它占的显存仍体现在 `memory.free` 里，不会导致超排。
 - 同一台机器上另一个 unix 账号也跑 gpu-turbo：互相视为外部，授予窗口不协调。
 - supervisor 被杀后 run 的退出码拿不到（记 lost）。
-- 每卡 MPS（§8.5）：只覆盖单卡任务；同卡有别的任务在算时，MPS 任务的利用率按整卡计，不会被判为空转（`job.idle`、`idle_timeout_s` 只在整卡空闲时对它们生效）；显存上限只对声明了 `--vram` 的任务生效，且按启动时的预留固定；MPS 客户端崩在硬件级错误上时可能波及同卡的其他 MPS 客户端（device-side assert 实测只影响自己）。
+- 每卡 MPS（§8.5）：只覆盖单卡任务；同卡有别的任务在算时，MPS 任务的利用率按整卡计，不会被判为空转（`job.idle`、`idle_timeout_s` 只在整卡空闲时对它们生效）；显存上限只对声明了 `--vram` 的任务生效，且按启动时的预留固定；MPS 客户端崩在硬件级错误上时可能波及同卡的其他 MPS 客户端（device-side assert 实测只影响自己）；gtb 自己结束任务时先 `terminate_client` 再发信号，不再因取消波及他人（§8.5），但任务进程被 gtb 以外的人或 OOM killer 直接杀掉时仍可能波及。
 
 ## 附录 A：后端与包装层之间的契约
 
@@ -591,7 +592,7 @@ hook 的行为（三家同一套逻辑，输入输出格式由 `--host` 适配�
 
 ```json
 {
-  "host": "l40", "ts": 1796462400.0, "boot_id": "…", "version": "0.2.21", "daemon_alive": true,
+  "host": "l40", "ts": 1796462400.0, "boot_id": "…", "version": "0.2.22", "daemon_alive": true,
   "policy": {"cpu_reserve": 2, "mem_reserve_mib": 8192, "clean_threshold_mib": 1536, "vram_margin_mib": 512},
   "gpus": [{
     "index": 0, "uuid": "GPU-…", "name": "NVIDIA L40",

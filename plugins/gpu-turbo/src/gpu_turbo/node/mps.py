@@ -6,10 +6,11 @@ pipe directory alone: a control daemon that answers on its pipe is reused, anyth
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import time
 
-from .common import service_env
+from .common import atomic, read_json, service_env
 
 CONTROL = "nvidia-cuda-mps-control"
 SERVER = "nvidia-cuda-mps-server"
@@ -69,6 +70,71 @@ def send(home, p, uuid, command, timeout=10):
     env = dict(service_env(), **variables(home, p, uuid))
     return subprocess.run([control()], input=command + "\n", env=env, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, text=True, timeout=timeout)
+
+
+def ask(env, command, timeout):
+    """One command to a card's control daemon, addressed by a client's MPS variables. The control
+    program exits 0 even on errors ("Server 1 not found"): the answer is what it prints."""
+    return subprocess.run([control()], input=command + "\n", env=dict(service_env(), **env), stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, text=True, timeout=timeout).stdout
+
+
+def numbers(text):
+    return [int(line) for line in text.splitlines() if line.strip().isdigit()]
+
+
+def pipe_env(env):
+    """The MPS variables of a run's launch environment, enough to reach its card's control daemon."""
+    return {k: env[k] for k in ("CUDA_MPS_PIPE_DIRECTORY", "CUDA_MPS_LOG_DIRECTORY") if k in env}
+
+
+def dies_from(pid, sig):
+    """Whether `sig` ends the process outright: SIGKILL always, another signal unless the process catches
+    or ignores it. A process that catches SIGTERM can still finish its GPU work and exit normally."""
+    if sig == signal.SIGKILL:
+        return True
+    try:
+        fields = dict(line.split(":", 1) for line in Path("/proc/%d/status" % pid).read_text().splitlines()
+                      if ":" in line)
+        handled = int(fields["SigCgt"], 16) | int(fields["SigIgn"], 16)
+    except (OSError, KeyError, ValueError):
+        return False  # already gone
+    return not handled >> (sig - 1) & 1
+
+
+def terminate(env, pids, sig, timeout=10):
+    """End the GPU work of those `pids` that are MPS clients on this card, before a signal reaches them.
+
+    NVIDIA does not support killing an MPS client that still has GPU work in flight: the server can take
+    a fatal fault and end every client on the card. gtb hit this on 3090 and l40, where cancelling one job
+    took down other projects' jobs that had run for 10 hours. `terminate_client` ends one client's work
+    safely; its next CUDA call fails with cudaErrorMpsClientTerminated and it can then be signalled.
+    Failures are recorded, not raised: the signals follow either way. Returns a record for the run folder."""
+    record = dict(ts=time.time(), signal=int(sig), checked=len(pids), clients={}, terminated=[], failed={})
+    try:
+        for server in numbers(ask(env, "get_server_list", timeout)):
+            clients = numbers(ask(env, "get_client_list %d" % server, timeout))
+            record["clients"][str(server)] = len(clients)
+            for client in clients:
+                if client in pids:
+                    out = ask(env, "terminate_client %d %d" % (server, client), timeout)
+                    if out.split()[-1:] == ["0"]:
+                        record["terminated"].append(client)
+                    else:
+                        record["failed"][str(client)] = out.strip()[-200:]
+    except (OSError, subprocess.SubprocessError, Unavailable) as exc:
+        record["error"] = str(exc)[-200:]
+    return record
+
+
+def note(folder, record):
+    """Append a terminate() record to the run's terminate.json."""
+    path = Path(folder) / "terminate.json"
+    try:
+        records = read_json(path) if path.exists() else []
+    except (OSError, ValueError):
+        records = []
+    atomic(path, records + [record])
 
 
 def alive(home, p, uuid):
