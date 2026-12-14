@@ -18,7 +18,7 @@ gtb fleet init
 
 ## fleet 首次配置
 
-**先编辑 `~/.config/gpu-turbo/fleet.json`。** `fleet init` 只生成示例。删掉不由你管理的节点，配置 SSH 别名、可用卡号 `gpus_allowed`、保留空卡数 `reserve_empty`、临时目录 `scratch` 和日志目录 `log_dir`。普通命令也可能在后台刷新整份清单。
+**先编辑 `~/.config/gpu-turbo/fleet.json`。** `fleet init` 只生成示例。删掉不由你管理的节点，配置 SSH 别名、可用卡号 `gpus_allowed`、保留空卡数 `reserve_empty`、临时目录 `scratch` 和日志目录 `log_dir`。要在某台主机上限制同时使用的卡数而不固定卡号，在该主机写 `~/.local/state/gpu-turbo/local.json`（`gpu_cap`），它不随策略推送，见 DESIGN 的主机策略一节。普通命令也可能在后台刷新整份清单。
 
 以下假设已登记并获准管理 `gpu1`。部署会写入节点程序与策略，默认配置开机及每 5 分钟保活。需要跳过 crontab 时加 `--no-autostart`。省略主机名会部署到清单里的所有节点。
 
