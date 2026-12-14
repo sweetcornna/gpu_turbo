@@ -334,6 +334,10 @@ def snapshot(db, home, p, raw):
     gpus = kernel.account_gpus(raw["cards"], leases, raw["procs"], nonces, p)
     drains = store.meta(db, "drains", {})
     gpus = [kernel.classify(dict(g, drain_job=drains.get(g["uuid"])), p) for g in gpus]
+    blocked, room = kernel.card_cap(gpus, p)
+    if room is not None:
+        gpus = [kernel.classify(dict(g, capped=g["index"] in blocked or (room == 0 and not g["leases"])), p)
+                for g in gpus]
     capacity = kernel.account_host(raw["cpu"], raw["mem"], jobs, p, raw["ts"])
     return dict(capacity, host=p["host"], ts=raw["ts"], boot_id=(PROC / "sys/kernel/random/boot_id").read_text().strip(),
                 version=VERSION, daemon_alive=locked(home / "daemon.lock"), policy=p, jobs=jobs, gpus=gpus,

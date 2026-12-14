@@ -11,7 +11,7 @@ import sys
 import tempfile
 import time
 
-VERSION = "0.2.19"
+VERSION = "0.2.20"
 WATCH_BATCH = 256
 WATCH_SECONDS = 5
 LOG_CHUNK = 65536
@@ -116,13 +116,44 @@ def policy(home, overrides):
     return result
 
 
+# Node-local limits from <home>/local.json. Controllers never push or hash them, so a host owner can
+# set them without every controller agreeing on a new policy.
+LOCAL_KEYS = ("gpu_cap", "gpu_cap_prefer")
+
+
+def local_limits(home):
+    """Read the node-local limits. A broken file closes every new card rather than lifting the cap."""
+    def broken(reason):
+        return dict(gpu_cap=0, gpu_cap_prefer=[], local_error=reason)
+    path = home / "local.json"
+    try:
+        data = json.loads(path.read_text())
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        return broken("unreadable local.json")
+    result = {}
+    cap = data.get("gpu_cap") if isinstance(data, dict) else None
+    prefer = data.get("gpu_cap_prefer", []) if isinstance(data, dict) else None
+    if not isinstance(data, dict) or set(data) - set(LOCAL_KEYS):
+        return broken("unknown fields in local.json")
+    if cap is not None:
+        if type(cap) is not int or cap < 0:
+            return broken("invalid gpu_cap")
+        if not (isinstance(prefer, list) and all(type(i) is int and i >= 0 for i in prefer)):
+            return broken("invalid gpu_cap_prefer")
+        result = dict(gpu_cap=cap, gpu_cap_prefer=prefer)
+    return result
+
+
 # Policy fields added in 0.2.12. At their defaults they stay out of the hash, so 0.2.11
 # controllers, which do not know them, still match a node that keeps them at the defaults.
 HASH_OPTIONAL = ("mps", "mps_idle_stop_s", "mps_mem_limit", "mps_dir")
 
 
 def policy_hash(p):
-    p = {k: v for k, v in p.items() if not (k in HASH_OPTIONAL and v == DEFAULTS[k])}
+    p = {k: v for k, v in p.items()
+         if k not in LOCAL_KEYS + ("local_error",) and not (k in HASH_OPTIONAL and v == DEFAULTS[k])}
     return hashlib.sha256(json.dumps(p, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 

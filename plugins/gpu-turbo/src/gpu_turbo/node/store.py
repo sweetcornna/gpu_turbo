@@ -8,7 +8,7 @@ import time
 import uuid
 
 from . import mps
-from .common import atomic, detect_backend, policy, read_json
+from .common import LOCAL_KEYS, atomic, detect_backend, local_limits, policy, read_json
 
 LIVE_STATES = ("held", "queued", "starting", "running", "granted", "orphaned", "migrating")
 LIVE = str(LIVE_STATES)
@@ -123,13 +123,14 @@ def put(db, key, value):
 def effective(db, home):
     pending = meta(db, "policy_pending")
     path = home / "policy.json"
-    return policy(home, pending if pending is not None else read_json(path) if path.exists() else {})
+    p = policy(home, pending if pending is not None else read_json(path) if path.exists() else {})
+    return dict(p, **local_limits(home))
 
 
 def flush_policy(db, home):
     p = effective(db, home)
     if meta(db, "policy_pending") is not None or not (home / "policy.json").exists():
-        atomic(home / "policy.json", p)
+        atomic(home / "policy.json", {k: v for k, v in p.items() if k not in LOCAL_KEYS + ("local_error",)})
         db.execute("DELETE FROM meta WHERE key='policy_pending'")
     return p
 

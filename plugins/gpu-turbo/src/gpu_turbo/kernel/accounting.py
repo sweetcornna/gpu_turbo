@@ -18,13 +18,27 @@ def memory_ceiling(mem, policy):
     return min(total - memory_floor(total, policy), mem.get("cgroup_limit_mib", total))
 
 
+def card_cap(cards, policy):
+    """Apply the node-local `gpu_cap`: at most that many cards hold gtb leases at once.
+
+    Returns the leased cards beyond the cap, which take no new work until they drain, and how many
+    unleased cards may still be opened (None without a cap). Cards in `gpu_cap_prefer` are kept first.
+    """
+    cap = policy.get("gpu_cap")
+    if cap is None:
+        return set(), None
+    rank = {index: n for n, index in enumerate(policy.get("gpu_cap_prefer") or ())}
+    used = sorted((c for c in cards if c["leases"]), key=lambda c: (rank.get(c["index"], len(rank)), c["index"]))
+    return {c["index"] for c in used[cap:]}, max(0, cap - len(used))
+
+
 def classify(card, policy):
     leases = card["leases"]
     held = sum(max(0, item["reserved_mib"] - item["observed_mib"]) for item in leases)
     free = None
     if card["free_mib"] is not None and card["external_mib"] is not None:
         free = card["free_mib"] - held - margin(card, policy)
-    allowed = policy["gpus_allowed"] is None or card["index"] in policy["gpus_allowed"]
+    allowed = (policy["gpus_allowed"] is None or card["index"] in policy["gpus_allowed"]) and not card.get("capped")
     closed = (not allowed or not card["healthy"] or free < 0
               or any(item["exclusive"] for item in leases))
     if closed or card["drain_job"] is not None:

@@ -1149,6 +1149,26 @@ class RuntimeTests(unittest.TestCase):
         for changed in (dict(mps=False), dict(mps_mem_limit=True)):
             self.assertNotEqual(policy_hash(policy(self.home, dict(mem_limit_mib=1024, reserve_empty=2, **changed))), digest)
 
+    def test_local_card_cap_stays_out_of_policy(self):
+        self.gpus([0, 0, 0])
+        before = self.call("hello")["policy_hash"]
+        atomic(self.home / "local.json", dict(gpu_cap=0, gpu_cap_prefer=[]))
+        self.assertEqual(self.call("hello")["policy_hash"], before)
+        self.assertEqual(store.effective(self.db, self.home)["gpu_cap"], 0)
+        changed = self.call("set_policy", policy=dict(self.settings, reserve_empty=1))
+        self.until(lambda: read_json(self.home / "policy.json").get("reserve_empty") == 1)
+        self.assertEqual(self.call("hello")["policy_hash"], changed["policy_hash"])
+        self.assertFalse({"gpu_cap", "gpu_cap_prefer", "local_error"} & set(read_json(self.home / "policy.json")))
+        self.assertEqual(store.effective(self.db, self.home)["gpu_cap"], 0)
+        cards = self.call("status")["gpus"]
+        self.assertEqual([(c["allowed"], c["class"], c["capped"]) for c in cards], [(False, "closed", True)] * 3)
+        for bad in ("oops", dict(gpu_cap=-1), dict(gpu_cap=2, gpu_cap_prefer="0"), dict(gpu_cap=1, extra=1)):
+            atomic(self.home / "local.json", bad)
+            p = store.effective(self.db, self.home)
+            self.assertEqual(p["gpu_cap"], 0)  # a broken file must not lift the cap
+            self.assertIn("local_error", p)
+            self.assertEqual(policy_hash(p), changed["policy_hash"])
+
     def test_mem_limit_policy_field(self):
         self.assertIsNone(policy(self.home, {})["mem_limit_mib"])
         self.assertEqual(policy(self.home, dict(mem_limit_mib=358400))["mem_limit_mib"], 358400)

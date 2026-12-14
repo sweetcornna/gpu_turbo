@@ -139,6 +139,57 @@ class KernelTests(unittest.TestCase):
             self.assertIn("waiting", sim.step(5)["queue"])
             self.assertEqual(sim.step(6)["grants"][0]["leases"][0]["gpu_index"], 2)
 
+    def test_card_cap_limits_cards_holding_leases(self):
+        sim = Simulator([24576] * 4, dict(gpu_cap=2, gpu_cap_prefer=[]))
+        for i in range(6):
+            sim.submit(job(str(i), 4096), duration=10)
+        sim.submit(job("wide", 4096, gpus=(3, 3)), duration=10)
+        result = sim.step(0)
+        used = {l["gpu_index"] for g in result["grants"] for l in g["leases"]}
+        self.assertEqual(used, {0, 1})
+        self.assertEqual(len(result["grants"]), 6)
+        reason = result["queue"]["wide"]["blocked_reason"]
+        self.assertIn("GPU2 2-card cap reached", reason)
+        self.assertIn("GPU3 2-card cap reached", reason)
+        # A range request takes only the cards the cap still allows.
+        sim = Simulator([24576] * 4, dict(gpu_cap=3, gpu_cap_prefer=[]))
+        sim.submit(job("range", 4096, gpus=(1, 4)), duration=10)
+        self.assertEqual(len(sim.step(0)["grants"][0]["leases"]), 3)
+
+    def test_card_cap_opens_only_clean_cards(self):
+        sim = Simulator([24576] * 3, dict(gpu_cap=2, gpu_cap_prefer=[]), external={0: [0, 8192, 0]})
+        for name in ("a", "b"):
+            sim.submit(job(name, 4096, light=True), duration=10)
+        result = sim.step(0)
+        # Light jobs would normally squeeze onto GPU1 beside the external process.
+        self.assertEqual(sorted(l["gpu_index"] for g in result["grants"] for l in g["leases"]), [0, 0])
+        cards = sim.snapshot()["gpus"]
+        self.assertEqual([g["index"] for g in candidates(job("next", 4096, light=True), cards, {}, sim.policy, 1)],
+                         [0, 2])
+        sim.submit(job("pair", 4096, gpus=(3, 3)), duration=10)
+        self.assertIn("GPU1 external use 8192 MiB; under the card cap only clean cards open",
+                      sim.step(1)["queue"]["pair"]["blocked_reason"])
+        uncapped = Simulator([24576] * 3, external={0: [0, 8192, 0]})
+        cards = uncapped.snapshot()["gpus"]
+        self.assertIn(1, [g["index"] for g in candidates(job("x", 4096, light=True), cards, {}, uncapped.policy, 0)])
+
+    def test_card_cap_drains_cards_beyond_it_in_preference_order(self):
+        sim = Simulator([24576] * 4)
+        for i in range(3):
+            sim.submit(job("big" + str(i), 20000), duration=50)
+        self.assertEqual(sorted(l["gpu_index"] for g in sim.step(0)["grants"] for l in g["leases"]), [0, 1, 2])
+        sim.policy.update(gpu_cap=2, gpu_cap_prefer=[2, 3])
+        cards = sim.snapshot()["gpus"]
+        # Keep GPU2 (preferred), then the lowest index; GPU1 drains and GPU3 stays closed to gtb.
+        self.assertEqual(sorted(g["index"] for g in candidates(job("small"), cards, {}, sim.policy, 1)), [0, 2])
+        sim.submit(job("small", 1024, enqueued_at=1), duration=5)
+        result = sim.step(1)
+        self.assertIn(result["grants"][0]["leases"][0]["gpu_index"], (0, 2))
+        sim.submit(job("whole", None, exclusive=True, enqueued_at=2))
+        reason = sim.step(2)["queue"]["whole"]["blocked_reason"]
+        self.assertIn("GPU1 over the 2-card cap, draining", reason)
+        self.assertIn("GPU3 2-card cap reached", reason)
+
     def test_a5_candidate_order(self):
         sim = Simulator([24576] * 6, dict(reserve_empty=1, reserve_patience_s=2))
         cards = sim.snapshot()["gpus"]
