@@ -124,7 +124,10 @@ def effective(db, home):
     pending = meta(db, "policy_pending")
     path = home / "policy.json"
     p = policy(home, pending if pending is not None else read_json(path) if path.exists() else {})
-    return apply_local(p, local_limits(home))
+    p = apply_local(p, local_limits(home))
+    if p.get("gpu_cap_extra"):
+        p["gpu_cap_state"] = meta(db, "gpu_cap_state", {})
+    return p
 
 
 def flush_policy(db, home):

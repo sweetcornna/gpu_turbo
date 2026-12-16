@@ -11,7 +11,7 @@ import sys
 import tempfile
 import time
 
-VERSION = "0.2.23"
+VERSION = "0.2.24"
 WATCH_BATCH = 256
 WATCH_SECONDS = 5
 LOG_CHUNK = 65536
@@ -119,10 +119,11 @@ def policy(home, overrides):
 # Node-local limits from <home>/local.json. Controllers never push or hash them, so a host owner can
 # set them without every controller agreeing on a new policy. A local `gpus_allowed` replaces the pushed
 # card set; the pushed one is kept under PUSHED_GPUS so the hash and policy.json still match controllers.
-LOCAL_KEYS = ("gpu_cap", "gpu_cap_prefer")
+LOCAL_KEYS = ("gpu_cap", "gpu_cap_prefer", "gpu_cap_extra")
 LOCAL_FILE_KEYS = LOCAL_KEYS + ("gpus_allowed",)
 PUSHED_GPUS = "pushed_gpus_allowed"
-NOT_PUSHED = LOCAL_KEYS + ("local_error", PUSHED_GPUS)
+NOT_PUSHED = LOCAL_KEYS + ("gpu_cap_state", "local_error", PUSHED_GPUS)
+EXTRA_DEFAULTS = dict(empty_s=600, cpu_max=0.85, job_s=7200)
 
 
 def local_limits(home):
@@ -152,6 +153,18 @@ def local_limits(home):
         if not (isinstance(prefer, list) and all(type(i) is int and i >= 0 for i in prefer)):
             return broken("invalid gpu_cap_prefer")
         result.update(gpu_cap=cap, gpu_cap_prefer=prefer)
+    if data.get("gpu_cap_extra") is not None:
+        extra = data["gpu_cap_extra"]
+        if cap is None or not isinstance(extra, dict) or set(extra) - set(EXTRA_DEFAULTS) - {"keep_empty"}:
+            return broken("invalid gpu_cap_extra")
+        extra = dict(EXTRA_DEFAULTS, **extra)
+        keep = extra.get("keep_empty")
+        if not (isinstance(keep, list) and keep and all(type(n) is int and n >= 0 for n in keep)
+                and keep == sorted(keep)
+                and all(type(extra[k]) in (int, float) and extra[k] > 0 for k in EXTRA_DEFAULTS)
+                and extra["cpu_max"] <= 1):
+            return broken("invalid gpu_cap_extra")
+        result["gpu_cap_extra"] = extra
     return result
 
 

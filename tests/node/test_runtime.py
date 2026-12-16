@@ -1267,6 +1267,44 @@ class RuntimeTests(unittest.TestCase):
             self.assertIn("local_error", p)
             self.assertEqual(policy_hash(p), changed["policy_hash"])
 
+    def test_local_extra_cards_state_and_validation(self):
+        self.gpus([0, 0, 0, 0])
+        before = self.call("hello")["policy_hash"]
+        extra = dict(keep_empty=[1, 2], empty_s=1)
+        atomic(self.home / "local.json", dict(gpu_cap=1, gpu_cap_extra=extra))
+        self.until(lambda: self.call("status")["policy"].get("gpu_cap_state", {}).get("max") == 3)
+        p = self.call("status")["policy"]
+        self.assertEqual(p["gpu_cap_extra"], dict(keep_empty=[1, 2], empty_s=1, cpu_max=0.85, job_s=7200))
+        self.assertEqual(self.call("hello")["policy_hash"], before)
+        self.assertFalse({"gpu_cap_extra", "gpu_cap_state"} & set(read_json(self.home / "policy.json")))
+        self.until(lambda: store.meta(self.db, "gpu_cap_days") is not None)
+        day, = store.meta(self.db, "gpu_cap_days").values()
+        self.assertEqual(set(day), {"seconds", "none_empty", "extra", "opened", "drained"})
+        for bad in (dict(gpu_cap_extra=extra), dict(gpu_cap=1, gpu_cap_extra=[1]), dict(gpu_cap=1, gpu_cap_extra={}),
+                    dict(gpu_cap=1, gpu_cap_extra=dict(keep_empty=[2, 1])),
+                    dict(gpu_cap=1, gpu_cap_extra=dict(extra, cpu_max=85)),
+                    dict(gpu_cap=1, gpu_cap_extra=dict(extra, more=1))):
+            atomic(self.home / "local.json", bad)
+            p = store.effective(self.db, self.home)
+            self.assertEqual((p["gpu_cap"], p["local_error"]), (0, "invalid gpu_cap_extra"))
+            self.assertNotIn("gpu_cap_extra", p)
+        # Without the extra fields the plain cap works as before and the old state is ignored.
+        atomic(self.home / "local.json", dict(gpu_cap=1))
+        self.assertNotIn("gpu_cap_state", store.effective(self.db, self.home))
+
+    def test_local_extra_card_opens_for_a_short_job(self):
+        self.gpus([0, 0, 0])
+        atomic(self.home / "local.json", dict(gpu_cap=1, gpu_cap_extra=dict(keep_empty=[1], empty_s=1, cpu_max=1)))
+        self.submit(*[self.spec(jid, "sleep 60", time_limit_s=limit)
+                      for jid, limit in (("base", None), ("long", None), ("short", 3600))])
+        self.reaches("short", "running")
+        state = self.call("status")["policy"]["gpu_cap_state"]
+        self.assertEqual((state["leased"], state["max"]), (2, 2))
+        self.assertEqual(self.state("long"), "queued")
+        reason = store.jobs(self.db, "WHERE id=?", ("long",))[0]["blocked_reason"]
+        self.assertIn("2-card cap reached", reason)
+        self.until(lambda: list(store.meta(self.db, "gpu_cap_days").values())[0]["opened"] == 1)
+
     def test_local_gpus_allowed_replaces_the_pushed_card_set(self):
         self.gpus([0, 0, 0])
         first = self.call("set_policy", policy=dict(self.settings, gpus_allowed=[0]))

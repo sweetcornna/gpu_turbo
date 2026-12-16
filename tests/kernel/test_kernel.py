@@ -4,7 +4,7 @@ import time
 import unittest
 
 from gpu_turbo.kernel import (account_gpus, account_host, candidates, claim_expired, classify,
-                              cpu_sample, dependency_action, exit_state, parse_gpus,
+                              cpu_sample, dependency_action, exit_state, extra_cards, parse_gpus,
                               oom_outcome, parse_meminfo, parse_stat, record_peak, run_actions, schedule)
 from .simulator import POLICY, Simulator, job
 
@@ -189,6 +189,146 @@ class KernelTests(unittest.TestCase):
         reason = sim.step(2)["queue"]["whole"]["blocked_reason"]
         self.assertIn("GPU1 over the 2-card cap, draining", reason)
         self.assertIn("GPU3 2-card cap reached", reason)
+
+    def extra_sim(self, external=None, floor=2, keep=(1, 2), n=6):
+        extra = dict(keep_empty=list(keep), empty_s=600, cpu_max=0.85, job_s=7200)
+        sim = Simulator([24576] * n, dict(gpu_cap=floor, gpu_cap_prefer=[], gpu_cap_extra=extra),
+                        ncores=64, external=external)
+        for i in range(12):
+            # 20 GiB jobs: one per card.
+            sim.submit(job("s%02d" % i, 20000, fixed_vram=True, time_limit_s=7200, enqueued_at=i / 100), duration=3000)
+        return sim
+
+    def held(self, sim):
+        return sorted({l["gpu_index"] for l in sim.leases})
+
+    def run_sim(self, sim, start, stop, step=20):
+        for now in range(start, stop, step):
+            sim.step(now)
+
+    def test_extra_cards_open_in_steps_and_leave_empty_cards(self):
+        sim = self.extra_sim()
+        self.run_sim(sim, 0, 600)
+        self.assertEqual(self.held(sim), [0, 1])  # no card has been empty for 10 min yet
+        result = sim.step(600)
+        self.assertEqual(self.held(sim), [0, 1, 2])  # one at a time
+        reason = result["queue"]["s05"]["blocked_reason"]
+        self.assertIn("GPU3 3-card cap reached", reason)
+        sim.step(620)
+        self.assertEqual(self.held(sim), [0, 1, 2])
+        self.run_sim(sim, 640, 1200)
+        # The 4th card leaves two of six empty; the cap ends there.
+        self.assertEqual(self.held(sim), [0, 1, 2, 3])
+        self.assertEqual(sim.policy["gpu_cap_state"]["max"], 4)
+
+    def test_extra_cards_need_enough_empty_cards_and_cpu(self):
+        sim = self.extra_sim(n=4)
+        self.run_sim(sim, 0, 1200)
+        self.assertEqual(self.held(sim), [0, 1, 2])  # a 4th would need three cards empty
+        self.assertIn("no extra card: needs 3 cards empty for 10 min, 1 now",
+                      sim.step(1200)["queue"]["s05"]["blocked_reason"])
+        sim = self.extra_sim(n=3)
+        self.run_sim(sim, 0, 1200)
+        self.assertEqual(self.held(sim), [0, 1])
+        sim = self.extra_sim()
+        real = sim.snapshot
+
+        def busy(share):
+            def snapshot():
+                snap = real()
+                snap["cpu"]["busy_ema"] = share * 64
+                return snap
+            return snapshot
+        sim.snapshot = busy(0.9)
+        self.run_sim(sim, 0, 1200)
+        self.assertEqual(self.held(sim), [0, 1])
+        self.assertIn("no extra card: host CPU 90% busy, must be under 85%",
+                      sim.step(1200)["queue"]["s05"]["blocked_reason"])
+        sim.snapshot = busy(0.5)
+        sim.step(1220)
+        self.assertEqual(self.held(sim), [0, 1, 2])
+
+    def test_extra_cards_take_only_short_jobs(self):
+        sim = self.extra_sim()
+        for jid in sim.jobs:
+            sim.jobs[jid]["time_limit_s"] = None
+        sim.jobs["s11"]["time_limit_s"] = 3600
+        sim.jobs["s10"].update(time_limit_s=3600, kind="reserve")  # holds its card after the command ends
+        self.run_sim(sim, 0, 1200)
+        self.assertEqual(self.held(sim), [0, 1, 2])
+        self.assertEqual(sorted(sim.started), ["s00", "s01", "s11"])
+        self.assertIn("extra cards take only jobs with --time-limit up to 120 min",
+                      sim.step(1200)["queue"]["s05"]["blocked_reason"])
+        # A short job on a kept card does not let a third card turn long.
+        long_cards = {l["gpu_index"] for l in sim.leases if not l["limit_s"]}
+        self.assertEqual(long_cards, {0, 1})
+
+    def test_extra_cards_drain_when_others_need_cards(self):
+        external = {0: [0] * 6, 1300: [0, 0, 0, 0, 0, 4096], 1320: [0] * 6, 1500: [0, 0, 0, 0, 0, 4096]}
+        sim = self.extra_sim(external=external)
+        self.run_sim(sim, 0, 1500)
+        self.assertEqual(self.held(sim), [0, 1, 2, 3])
+        self.assertEqual(sim.policy["gpu_cap_state"]["draining"], [])  # a 20 s blip drains nothing
+        self.run_sim(sim, 1500, 1560)
+        self.assertEqual(sim.policy["gpu_cap_state"]["draining"], [])
+        sim.step(1560)
+        # GPU0 and GPU1 started first, so one of them is free soonest.
+        self.assertEqual(sim.policy["gpu_cap_state"]["draining"], ["GPU-0"])
+        sim.external[1600] = [0] * 6  # the shortage ends, the drain goes on
+        self.run_sim(sim, 1580, 2980)
+        self.assertEqual(sim.policy["gpu_cap_state"]["draining"], ["GPU-0"])
+        self.run_sim(sim, 2980, 3100)
+        self.assertEqual(sim.policy["gpu_cap_state"]["draining"], [])
+        self.assertLessEqual(len(self.held(sim)), 3)
+
+    def test_extra_cards_drain_stops_at_the_base_cap(self):
+        taken = [0, 0, 0, 0, 4096, 4096]
+        sim = self.extra_sim(external={0: [0] * 6, 1200: taken})
+        for i in range(2, 12):
+            sim.programs["s%02d" % i]["duration"] = 6000
+
+        def settled():
+            state = sim.policy["gpu_cap_state"]
+            return len(self.held(sim)), len(state["draining"]), state["cap"]
+        self.run_sim(sim, 0, 1300)
+        self.assertEqual(settled(), (4, 1, 3))  # giving back one leaves the one empty card a 3rd card needs
+        self.run_sim(sim, 1300, 3040)
+        # GPU0 drained and GPU1 finished at 3000 s. Both must stay empty for 10 min before one is taken again.
+        self.assertEqual(settled(), (2, 0, 2))
+        self.run_sim(sim, 3040, 3700)
+        self.assertEqual(settled(), (3, 0, 3))
+        sim.external[3700] = [0, 4096, 0, 0, 4096, 4096]  # others take the last empty card
+        self.run_sim(sim, 3700, 3800)
+        self.assertEqual(settled(), (3, 1, 2))
+        for now in range(3800, 60000, 20):
+            sim.step(now)
+            if sim.jobs["s11"]["state"] == "queued":
+                self.assertGreaterEqual(settled()[0] - settled()[1], 2)
+        self.assertEqual([j["state"] for j in sim.jobs.values()], ["succeeded"] * 12)
+
+    def test_extra_cards_count_unreadable_cards_as_taken_and_lose_stale_state(self):
+        sim = self.extra_sim()
+        cards = sim.snapshot()["gpus"]
+        cpu = dict(ncores=64, busy_ema=0)
+        state = extra_cards(cards, sim.policy, {}, cpu, 0)
+        self.assertEqual(len(state["ready"]), 0)
+        state = extra_cards(cards, sim.policy, dict(state, ts=590), cpu, 600)
+        self.assertEqual(len(state["ready"]), 6)
+        blind = [dict(c, healthy=False, external_mib=None) for c in cards]
+        self.assertEqual(extra_cards(blind, sim.policy, state, cpu, 602)["ready"], [])
+        self.assertEqual(extra_cards(cards, sim.policy, state, cpu, 900)["ready"], [])
+
+    def test_lowering_to_a_base_cap_with_extra_cards_drains_long_cards(self):
+        sim = Simulator([24576] * 4)
+        for i in range(3):
+            sim.submit(job("big" + str(i), 20000), duration=5000)
+        sim.step(0)
+        sim.policy.update(gpu_cap=2, gpu_cap_prefer=[2, 3], gpu_cap_extra=dict(
+            keep_empty=[1], empty_s=600, cpu_max=0.85, job_s=7200))
+        sim.submit(job("next", 1024, enqueued_at=1), duration=5000)
+        result = sim.step(1)
+        self.assertEqual(sim.policy["gpu_cap_state"]["draining"], ["GPU-1"])
+        self.assertIn(result["grants"][0]["leases"][0]["gpu_index"], (0, 2))
 
     def test_a5_candidate_order(self):
         sim = Simulator([24576] * 6, dict(reserve_empty=1, reserve_patience_s=2))

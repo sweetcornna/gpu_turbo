@@ -1,4 +1,4 @@
-from .accounting import ACTIVE, card_cap, classify
+from .accounting import ACTIVE, card_cap, classify, holds_long, is_short, job_limit
 from .capacity import MemoryBudget, drained_mib, retry_ceiling
 from .lifecycle import elastic_vram, profile_key, request_mib
 
@@ -9,18 +9,29 @@ def _fits(job, need, free, total):
     return free >= 0 if job["res"]["exclusive"] else 2 * free >= total
 
 
-def _within_cap(cards, room):
-    """Keep at most `room` cards that would be newly opened (None: no cap)."""
-    if room is None:
+def _within_cap(job, cards, limits, policy):
+    """Keep the cards this job may use at once under the node-local cap."""
+    if limits.room is None:
         return cards
-    kept, opened = [], 0
+    room, long_room = limits.room, _long_room(job, limits, policy)
+    kept = []
     for card in cards:
-        if not card["leases"]:
-            if opened >= room:
-                continue
-            opened += 1
+        opens = not card["leases"]
+        turns = long_room is not None and not holds_long(card, policy["gpu_cap_extra"])
+        if opens and (room <= 0 or not limits.opens(card)) or turns and long_room <= 0:
+            continue
+        room -= opens
+        if turns:
+            long_room -= 1
         kept.append(card)
     return kept
+
+
+def _long_room(job, limits, policy):
+    """How many more cards may take a job that has no short time limit (None: no limit for this job)."""
+    if limits.long_room is None or is_short(job_limit(job), policy["gpu_cap_extra"]):
+        return None
+    return limits.long_room
 
 
 def candidates(job, cards, profiles, policy, now, pack=False, extra=False):
@@ -28,16 +39,16 @@ def candidates(job, cards, profiles, policy, now, pack=False, extra=False):
     res = job["res"]
     retry = job["retry_gpu_uuid"]
     cards = list(cards)
-    blocked, room = card_cap(cards, policy)
+    limits = card_cap(cards, policy)
     clean, own, ext = [], [], []
     clean_count = 0
     for card in cards:
-        if card["index"] in blocked:
+        if card["index"] in limits.blocked:
             continue
         if card["drain_job"] == job["id"]:
             card = classify(dict(card, drain_job=None), policy)
         kind = card["class"]
-        if kind == "closed" or room is not None and kind == "ext" and not card["leases"]:
+        if kind == "closed" or limits.room is not None and kind == "ext" and not card["leases"]:
             continue
         clean_count += kind == "clean"
         if not _fits(job, need, card["sched_free_mib"], card["total_mib"]):
@@ -53,7 +64,7 @@ def candidates(job, cards, profiles, policy, now, pack=False, extra=False):
     slots = max(0, clean_count - policy["reserve_empty"])
     normal = clean[:slots]
     if extra:
-        return _within_cap(normal, room)
+        return _within_cap(job, normal, limits, policy)
     reserved = clean[slots:] if now - job["arrived_at"] >= policy["reserve_patience_s"] else []
 
     def fit_order(card):
@@ -61,29 +72,29 @@ def candidates(job, cards, profiles, policy, now, pack=False, extra=False):
 
     shared = sorted(own, key=fit_order) + sorted(ext, key=fit_order)
     if need is not None and retry is None and (pack or res["light"]):
-        return _within_cap(shared + normal + reserved, room)
-    return _within_cap(normal + shared + reserved, room)
+        return _within_cap(job, shared + normal + reserved, limits, policy)
+    return _within_cap(job, normal + shared + reserved, limits, policy)
 
 
 def _drain_cards(job, cards, profiles, policy, previous):
     need = request_mib(job, profiles)
     whole = need is None or job["res"]["exclusive"]
     cards = list(cards)
-    blocked, room = card_cap(cards, policy)
+    limits = card_cap(cards, policy)
     possible = []
     for card in cards:
-        if not card["allowed"] or not card["healthy"] or card["index"] in blocked:
+        if not card["allowed"] or not card["healthy"] or card["index"] in limits.blocked:
             continue
         foreign = card["external_mib"] > policy["clean_threshold_mib"]
         if foreign and (whole or job["retry_gpu_uuid"] or not policy["squeeze_foreign"]
-                        or room is not None and not card["leases"]):
+                        or limits.room is not None and not card["leases"]):
             continue
         usable = drained_mib(card, policy)
         if _fits(job, need, usable, card["total_mib"]):
             possible.append(card)
     count = job["res"]["gpus"][0]
     possible.sort(key=lambda g: (sum(l["reserved_mib"] for l in g["leases"]), g["index"]))
-    possible = _within_cap(possible, room)
+    possible = _within_cap(job, possible, limits, policy)
     if len(possible) < count:
         return []
     if len(previous) == count and set(previous) <= {card["uuid"] for card in possible}:
@@ -114,7 +125,7 @@ def _lease(job, card, need, profiles, policy, now):
                 reserved_mib=card["sched_free_mib"] if whole else need,
                 exclusive=job["res"]["exclusive"], elastic=elastic_vram(job, profiles, policy),
                 fixed_vram=job["res"].get("fixed_vram", False),
-                observed_mib=0, peak_mib=0, peak_at=now, granted_at=now)
+                limit_s=job_limit(job), observed_mib=0, peak_mib=0, peak_at=now, granted_at=now)
 
 
 def _gpu_reason(job, need, cards, available, policy, now):
@@ -123,19 +134,22 @@ def _gpu_reason(job, need, cards, available, policy, now):
         "at least half the card" if need is None else "{} MiB".format(need))
     eligible = {g["index"] for g in available}
     cards = list(cards)
-    blocked, room = card_cap(cards, policy)
+    limits = card_cap(cards, policy)
+    extra = policy.get("gpu_cap_extra")
+    state = (policy.get("gpu_cap_state") or {}) if extra else {}
+    cap = max(policy["gpu_cap"], state.get("cap", 0)) if limits.room is not None else None
     reasons = []
     for g in cards:
         if g["index"] in eligible:
             continue
         exclusive = next((l["job"] for l in g["leases"] if l["exclusive"]), None)
-        if g["index"] in blocked:
-            cause = "over the %d-card cap, draining" % policy["gpu_cap"]
-        elif room == 0 and not g["leases"]:
-            cause = "%d-card cap reached" % policy["gpu_cap"]
+        if g["index"] in limits.blocked:
+            cause = "over the %d-card cap, draining" % cap
+        elif limits.room == 0 and not g["leases"]:
+            cause = "%d-card cap reached" % cap
             if policy.get("local_error"):
                 cause += " (" + policy["local_error"] + ")"
-        elif room is not None and not g["leases"] and g["external_mib"] > policy["clean_threshold_mib"]:
+        elif limits.room is not None and not g["leases"] and g["external_mib"] > policy["clean_threshold_mib"]:
             cause = "external use %d MiB; under the card cap only clean cards open" % g["external_mib"]
         elif not g["allowed"]:
             cause = "disabled by policy"
@@ -153,8 +167,12 @@ def _gpu_reason(job, need, cards, available, policy, now):
             cause = "%d MiB free" % max(0, g["sched_free_mib"])
         elif job["retry_gpu_uuid"] == g["uuid"] and g["leases"]:
             cause = "previous OOM, waiting for clean card"
-        elif room is not None and not g["leases"]:
-            cause = "%d-card cap allows %d more" % (policy["gpu_cap"], room)
+        elif _long_room(job, limits, policy) == 0 and not holds_long(g, extra):
+            cause = "extra cards take only jobs with --time-limit up to %d min" % (extra["job_s"] // 60)
+        elif limits.room is not None and not g["leases"] and not limits.opens(g):
+            cause = "empty for less than %d min" % (extra["empty_s"] // 60)
+        elif limits.room is not None and not g["leases"]:
+            cause = "%d-card cap allows %d more" % (cap, limits.room)
         else:
             cause = "reserved until %.0f" % (job["arrived_at"] + policy["reserve_patience_s"])
         reasons.append("GPU%d %s" % (g["index"], cause))
@@ -162,7 +180,8 @@ def _gpu_reason(job, need, cards, available, policy, now):
     if not cards:
         reasons.append("no GPUs detected")
     reason = "need %s on %d %s; %s" % (size, count, "GPU" if count == 1 else "GPU(s)", fits)
-    return reason + (" — " + ", ".join(reasons) if reasons else "")
+    reason += " — " + ", ".join(reasons) if reasons else ""
+    return reason + ("; no extra card: " + state["hold"] if state.get("hold") else "")
 
 
 def requested_cpus(job, snapshot):

@@ -1,4 +1,4 @@
-from gpu_turbo.kernel import (account_gpus, account_host, oom_outcome,
+from gpu_turbo.kernel import (account_gpus, account_host, extra_cards, oom_outcome,
                               reconcile_card, record_peak, schedule)
 
 
@@ -109,6 +109,9 @@ class Simulator:
                 self.finish(jid, oom)
                 program["oom_at"] = None
         self.before = self.snapshot()
+        if self.policy.get("gpu_cap_extra"):
+            self.policy["gpu_cap_state"] = extra_cards(self.before["gpus"], self.policy, self.policy.get(
+                "gpu_cap_state", {}), self.before["cpu"], now)
         jobs = [j for j in self.jobs.values() if j["arrived_at"] <= now]
         state = dict(jobs=jobs, profiles=self.profiles, last_grant_at=self.last)
         result = schedule(state, self.before, self.policy, now)

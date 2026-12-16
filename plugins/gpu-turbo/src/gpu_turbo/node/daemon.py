@@ -316,6 +316,38 @@ def count_day(db, status, now):
     store.put(db, "day_sample", [now, [len(cards), leased, external, idle, 0 if waiting else idle]])
 
 
+def extra_cap(db, status, now):
+    """Advance the node-local extra-card state, log its changes and count per day how it went."""
+    p = status["policy"]
+    if not p.get("gpu_cap_extra"):
+        return
+    old = p["gpu_cap_state"]
+    new = kernel.extra_cards(status["gpus"], p, old, status["cpu"], now)
+    p["gpu_cap_state"] = new
+    store.put(db, "gpu_cap_state", new)
+    status["gpus"] = kernel.mark_capped(status["gpus"], p)
+    index = {c["uuid"]: c["index"] for c in status["gpus"]}
+    before, after = set(old.get("draining", ())), set(new["draining"])
+    notes = ["GPU%s %s" % (index.get(u), what) for what, changed in (
+        ("starts to drain", after - before), ("no longer drains", before - after)) for u in changed]
+    more = new["leased"] - max(old.get("leased", new["leased"]), p["gpu_cap"])
+    if more > 0:
+        notes.append("opened %d extra" % more)
+    if notes:
+        print("%s extra cards: %s; %d held, %d empty" % (time.strftime("%F %T"), ", ".join(sorted(notes)),
+              new["leased"], new["empty"]), file=sys.stderr, flush=True)
+    days = store.meta(db, "gpu_cap_days", {})
+    day = days.setdefault(time.strftime("%F", time.localtime(now)),
+                          dict(seconds=0, none_empty=0, extra=0, opened=0, drained=0))
+    passed = min(max(0, now - old.get("ts", now)), 120)
+    day["seconds"] += passed
+    day["none_empty"] += passed * (old.get("empty") == 0)
+    day["extra"] += passed * max(0, old.get("leased", 0) - p["gpu_cap"])
+    day["opened"] += max(0, more)
+    day["drained"] += len(after - before)
+    store.put(db, "gpu_cap_days", dict(sorted(days.items())[-30:]))
+
+
 def tick(db, home):
     with store.transaction(db, True):
         p = store.flush_policy(db, home)
@@ -344,6 +376,7 @@ def tick(db, home):
         for c in status["gpus"]:
             c["leases"] = [l for l in c["leases"] if jobs[l["job"]]["state"] != "expired"]
         status.update(kernel.account_host(raw["cpu"], raw["mem"], status["jobs"], p, raw["ts"]))
+        extra_cap(db, status, now)
         grant(db, home, status, now)
         count_day(db, status, now)
         if now - store.meta(db, "last_cleanup", 0) >= 3600:
