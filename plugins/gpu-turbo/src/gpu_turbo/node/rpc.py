@@ -401,6 +401,7 @@ def read_op(db, home, op, a, p):
                 starts = dict(db.execute("SELECT job_id,started_at FROM runs WHERE ended_at IS NULL"))
                 status["gpus"] = [kernel.reconcile_card(c, starts, status["profiles"], status["policy"],
                                                         raw["ts"], False)["card"] for c in status["gpus"]]
+                status["gpus"] = kernel.mark_capped(status["gpus"], status["policy"])
             return probe.public_snapshot(status)
     if op == "wait":
         return wait(db, a)

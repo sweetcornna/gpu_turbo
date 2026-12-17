@@ -11,7 +11,7 @@ import sys
 import tempfile
 import time
 
-VERSION = "0.2.24"
+VERSION = "0.2.25"
 WATCH_BATCH = 256
 WATCH_SECONDS = 5
 LOG_CHUNK = 65536
@@ -119,11 +119,12 @@ def policy(home, overrides):
 # Node-local limits from <home>/local.json. Controllers never push or hash them, so a host owner can
 # set them without every controller agreeing on a new policy. A local `gpus_allowed` replaces the pushed
 # card set; the pushed one is kept under PUSHED_GPUS so the hash and policy.json still match controllers.
-LOCAL_KEYS = ("gpu_cap", "gpu_cap_prefer", "gpu_cap_extra")
+LOCAL_KEYS = ("gpu_cap", "gpu_cap_prefer", "gpu_cap_extra", "gpu_cap_share")
 LOCAL_FILE_KEYS = LOCAL_KEYS + ("gpus_allowed",)
 PUSHED_GPUS = "pushed_gpus_allowed"
-NOT_PUSHED = LOCAL_KEYS + ("gpu_cap_state", "local_error", PUSHED_GPUS)
-EXTRA_DEFAULTS = dict(empty_s=600, cpu_max=0.85, job_s=7200)
+NOT_PUSHED = LOCAL_KEYS + ("gpu_cap_state", "gpu_share_state", "local_error", PUSHED_GPUS)
+EXTRA_DEFAULTS = dict(empty_s=600, cpu_max=0.85)
+SHARE_DEFAULTS = dict(ours=0.2, others=0.6, steady_s=600)
 
 
 def local_limits(home):
@@ -165,6 +166,15 @@ def local_limits(home):
                 and extra["cpu_max"] <= 1):
             return broken("invalid gpu_cap_extra")
         result["gpu_cap_extra"] = extra
+    if data.get("gpu_cap_share") is not None:
+        share = data["gpu_cap_share"]
+        if cap is None or not isinstance(share, dict) or set(share) - set(SHARE_DEFAULTS):
+            return broken("invalid gpu_cap_share")
+        share = dict(SHARE_DEFAULTS, **share)
+        if not (all(type(v) in (int, float) and v > 0 for v in share.values())
+                and share["ours"] <= 1 and share["others"] <= 1):
+            return broken("invalid gpu_cap_share")
+        result["gpu_cap_share"] = share
     return result
 
 

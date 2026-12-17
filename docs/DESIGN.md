@@ -322,7 +322,7 @@ GPU_TURBO_MPS=0|1                 # 本次是否走主机的每卡 MPS（§8.5�
 `ssh <alias> python3 ~/.local/share/gpu-turbo/gpu_turbo.pyz node rpc` 从标准输入读取一个请求，向标准输出写一个响应。下方依次示意查询请求、成功响应和协议版本错误响应。
 
 ```jsonl
-{"v": 1, "op": "events", "args": {"cursor": 40}, "client": {"version": "0.2.24"}}
+{"v": 1, "op": "events", "args": {"cursor": 40}, "client": {"version": "0.2.25"}}
 {"ok": true, "result": {"events": [], "cursor": 40}}
 {"ok": false, "error": {"code": "version_mismatch", "message": "…"}}
 ```
@@ -407,13 +407,21 @@ gtb 默认让多个任务共卡，但不同进程在同一张卡上是分时运�
 
 宿主机本地限制（0.2.20 起）：`~/.local/state/gpu-turbo/local.json` 可写 `{"gpu_cap": 6, "gpu_cap_prefer": [4, 5]}`。`gpu_cap` 是同时持有 gtb 租约的卡数上限，卡号不固定：未到上限时只开干净卡，不挤到有外部进程的卡上；同一轮里的多卡任务、范围请求和饥饿腾卡都计入。超过上限时（例如刚写入上限），先按 `gpu_cap_prefer` 的顺序、再按卡号保留卡，其余持有租约的卡不再授予，任务自然结束后退出。排队原因写明 `N-card cap reached` 或 `over the N-card cap, draining`，`status` 中这些卡标 `capped` 且 `allowed` 为 false。这两个字段不写进 `policy.json`、不计入 policy hash，任何 controller 推送策略都不会改动它们，所以主机所有者可以单方面设定；daemon 每轮重读，改动几秒内生效。文件无法解析或字段非法时按 `gpu_cap: 0` 处理并在策略中给出 `local_error`，即停止开新卡而不是放开上限；删除文件即取消上限。用临时文件加 `mv` 原子替换。
 
-0.2.24 起可在 `gpu_cap` 之上再按空卡数加卡，例如 `{"gpu_cap": 5, "gpu_cap_extra": {"keep_empty": [1, 2, 2]}}`：`gpu_cap` 变为保底张数，`keep_empty` 第 n 项是持有第 `gpu_cap`+n 张卡时要给别人留的空卡数，项数决定最多多开几张（此例最多 8 张）。可选字段及默认值：`empty_s` 600、`cpu_max` 0.85、`job_s` 7200。规则如下。
+0.2.24 起可在 `gpu_cap` 之上再按空卡数加卡，例如 `{"gpu_cap": 5, "gpu_cap_extra": {"keep_empty": [1, 1, 1]}}`：`gpu_cap` 变为保底张数，`keep_empty` 第 n 项是持有第 `gpu_cap`+n 张卡时要给别人留的空卡数，项数决定最多多开几张（此例最多 8 张）。可选字段及默认值：`empty_s` 600、`cpu_max` 0.85。任务长短和时限不影响能用哪些卡；0.2.24 的 `job_s` 已取消，0.2.25 起写了它按非法字段处理。规则如下。
 
 - **加卡**：有任务放不下，且连续空了 `empty_s` 的干净卡在开完一张后仍够 `keep_empty`，整机 CPU 占用低于 `cpu_max`，没有卡正在退，距上次加卡满 60 s，才把上限加一。一次一张，只开已空满 `empty_s` 的卡。读不到的卡不算空卡。
-- **退卡**：空卡数低于当前张数对应的 `keep_empty` 并持续 60 s 时，选出超出保底的卡停止授予，先选任务最早到时限的卡。不终止任务；开始退后，即使空卡数回升也退到底，只有持有的卡数已回到 `gpu_cap` 才取消。
-- **长任务只用保底张数**：没有 `--time-limit`、时限超过 `job_s` 的任务以及 reserve，最多分布在 `gpu_cap` 张卡上。因此超出保底的卡都能在 `job_s` 内退回。
+- **退卡**：空卡数低于当前张数对应的 `keep_empty` 并持续 60 s 时，选一张卡停止授予，直到空卡够留或只剩 `gpu_cap` 张。先选没有外部进程的卡，因为退掉与别人共用的卡空不出整卡；再选“跑得最久的任务”开始得最晚的那张：任务何时结束无法预知，已经跑了很久的多半还要跑很久。不终止任务；开始退后，即使空卡数回升也退到底，只有持有的卡数已回到 `gpu_cap` 才取消。
 - 状态在策略的 `gpu_cap_state` 中给出：`cap` 当前上限、`max` 最多张数、`draining`、`ready`、`empty` 和 `hold`（此刻不能加卡的原因，也附在排队原因末尾）。每次加卡、退卡写入 `daemon.log`；`meta` 表的 `gpu_cap_days` 按天累计空卡为 0 的秒数、多用的卡秒数和加退次数，保留 30 天。超过 2 分钟没有轮询时丢弃旧状态，从头计时。
+- 配了 `gpu_cap_extra` 的主机不再看策略里的 `reserve_empty`，给别人留几张空卡只由 `keep_empty` 决定。`keep_empty` 可以是 0，即不留空卡。
 - 字段非法时同样按 `gpu_cap: 0` 加 `local_error` 处理。0.2.23 及更早的节点不认识 `gpu_cap_extra`，会按字段非法停止开新卡，所以回滚前先把 `local.json` 改回不含它的写法。
+
+0.2.25 起可用 `gpu_cap_share` 允许与外部进程共卡，例如 `{"gpu_cap": 3, "gpu_cap_share": {"ours": 0.2, "others": 0.6, "steady_s": 600}}`，三个字段都可省略，默认值即此例。两个比例都按整卡显存算，不同容量的卡用同一套设定。没有配置它时，有卡数上限的主机仍只开干净卡。
+
+- **只在不足 `gpu_cap` 张、又没有干净卡时挤**：外部占用不超过 `others`，并且连续 `steady_s` 变化不超过整卡的 5%，才可开这张卡，先选利用率最低的。到了 `gpu_cap` 张，再开的只能是干净卡。`steady_s` 从外部占用首次超过 `clean_threshold_mib` 算起，用外部进程的显存之和判断，不受本机任务启动时的短暂误差影响。设这一条是因为外部程序刚启动时占用常会猛涨（3090 实测：占用不到 4 GiB 的卡，30 分钟内有 22% 又涨了 8 GiB 以上）。
+- **与别人同卡时，gtb 合计不超过 `ours`**：按该卡各租约 `max(预留, 实测)` 之和加新任务的需求计算，不分谁先来。超出时只是不再加任务，不终止已有任务。
+- 独占、多卡以及显存需求未知的任务不与外部进程共卡；也不为饥饿任务排空有外部进程的卡。
+- `status` 里有外部进程的卡，`sched_free_mib` 已按上述规则收窄，不能再加任务时为 0。排队原因有 `memory of others changed within 10 min`、`others hold 70% of the card, over 60%`、`beside others gtb holds up to 4915 MiB, 915 left`、`only one-card jobs with a known size run beside others` 和 `external use N MiB; only clean cards open now`。
+- 各卡的稳定起点记在策略的 `gpu_share_state`。两次轮询相隔超过 `steady_s` 的一半（至少 2 分钟）就重新计时；主机很忙时一轮可能要几分钟，间隔较短且占用没变仍算稳定。`gpu_cap_state.shared` 是当前与别人共用的卡数，`gpu_cap_days` 的 `shared` 按天累计共用的卡秒数。字段非法时停止开新卡。0.2.24 及更早的节点不认识 `gpu_cap_share`，回滚前先从 `local.json` 去掉它。
 
 0.2.21 起 `local.json` 还可写 `gpus_allowed`（`null` 表示全部卡，或卡号列表），在本机替换推送来的卡号集合，例如 `{"gpu_cap": 3, "gpus_allowed": null}` 表示任意 3 张、不固定卡号。推送来的值仍原样写进 `policy.json`、仍决定 policy hash，生效策略中另以 `pushed_gpus_allowed` 给出；controller 之后再推送也只改这个推送值，本地值继续生效。非法值同样按 `gpu_cap: 0` 加 `local_error` 处理，此时推送来的 `gpus_allowed` 照常生效。
 
@@ -600,7 +608,7 @@ hook 的行为（三家同一套逻辑，输入输出格式由 `--host` 适配�
 
 ```json
 {
-  "host": "l40", "ts": 1796462400.0, "boot_id": "…", "version": "0.2.24", "daemon_alive": true,
+  "host": "l40", "ts": 1796462400.0, "boot_id": "…", "version": "0.2.25", "daemon_alive": true,
   "policy": {"cpu_reserve": 2, "mem_reserve_mib": 8192, "clean_threshold_mib": 1536, "vram_margin_mib": 512},
   "gpus": [{
     "index": 0, "uuid": "GPU-…", "name": "NVIDIA L40",

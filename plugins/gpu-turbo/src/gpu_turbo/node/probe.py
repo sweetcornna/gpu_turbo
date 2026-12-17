@@ -330,7 +330,6 @@ def snapshot(db, home, p, raw):
         # Re-evaluate live leases too: older nodes disabled elasticity after an overrun.
         lease.update(run=j["run"], name=j["name"], session=j["session"], started_at=starts.get(j["id"]),
                      mps=j["id"] in on_mps, fixed_vram=j["res"].get("fixed_vram", False),
-                     limit_s=kernel.job_limit(j),
                      elastic=not lease["exclusive"] and kernel.elastic_vram(j, profiles, p))
     gpus = kernel.account_gpus(raw["cards"], leases, raw["procs"], nonces, p)
     drains = store.meta(db, "drains", {})

@@ -64,6 +64,7 @@ def grant(db, home, status, now):
             store.save(db, job)
     for c in status["gpus"]:
         c.update(kernel.classify(dict(c, drain_job=decision["drains"].get(c["uuid"])), p))
+    status["gpus"] = kernel.mark_capped(status["gpus"], p)
     status["last_grant_at"] = decision["last_grant_at"]
     store.put(db, "drains", decision["drains"])
     store.put(db, "last_grant_at", decision["last_grant_at"])
@@ -316,6 +317,15 @@ def count_day(db, status, now):
     store.put(db, "day_sample", [now, [len(cards), leased, external, idle, 0 if waiting else idle]])
 
 
+def share_cap(db, status, now):
+    """Advance the node-local record of how steady other users' memory is on each card."""
+    p = status["policy"]
+    if p.get("gpu_cap_share"):
+        p["gpu_share_state"] = kernel.watch_others(status["gpus"], p, p["gpu_share_state"], now)
+        store.put(db, "gpu_share_state", p["gpu_share_state"])
+        status["gpus"] = kernel.mark_capped(status["gpus"], p)
+
+
 def extra_cap(db, status, now):
     """Advance the node-local extra-card state, log its changes and count per day how it went."""
     p = status["policy"]
@@ -343,6 +353,7 @@ def extra_cap(db, status, now):
     day["seconds"] += passed
     day["none_empty"] += passed * (old.get("empty") == 0)
     day["extra"] += passed * max(0, old.get("leased", 0) - p["gpu_cap"])
+    day["shared"] = day.get("shared", 0) + passed * old.get("shared", 0)
     day["opened"] += max(0, more)
     day["drained"] += len(after - before)
     store.put(db, "gpu_cap_days", dict(sorted(days.items())[-30:]))
@@ -376,6 +387,7 @@ def tick(db, home):
         for c in status["gpus"]:
             c["leases"] = [l for l in c["leases"] if jobs[l["job"]]["state"] != "expired"]
         status.update(kernel.account_host(raw["cpu"], raw["mem"], status["jobs"], p, raw["ts"]))
+        share_cap(db, status, now)
         extra_cap(db, status, now)
         grant(db, home, status, now)
         count_day(db, status, now)

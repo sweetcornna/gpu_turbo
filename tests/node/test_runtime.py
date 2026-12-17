@@ -1274,16 +1274,16 @@ class RuntimeTests(unittest.TestCase):
         atomic(self.home / "local.json", dict(gpu_cap=1, gpu_cap_extra=extra))
         self.until(lambda: self.call("status")["policy"].get("gpu_cap_state", {}).get("max") == 3)
         p = self.call("status")["policy"]
-        self.assertEqual(p["gpu_cap_extra"], dict(keep_empty=[1, 2], empty_s=1, cpu_max=0.85, job_s=7200))
+        self.assertEqual(p["gpu_cap_extra"], dict(keep_empty=[1, 2], empty_s=1, cpu_max=0.85))
         self.assertEqual(self.call("hello")["policy_hash"], before)
         self.assertFalse({"gpu_cap_extra", "gpu_cap_state"} & set(read_json(self.home / "policy.json")))
         self.until(lambda: store.meta(self.db, "gpu_cap_days") is not None)
         day, = store.meta(self.db, "gpu_cap_days").values()
-        self.assertEqual(set(day), {"seconds", "none_empty", "extra", "opened", "drained"})
+        self.assertEqual(set(day), {"seconds", "none_empty", "extra", "shared", "opened", "drained"})
         for bad in (dict(gpu_cap_extra=extra), dict(gpu_cap=1, gpu_cap_extra=[1]), dict(gpu_cap=1, gpu_cap_extra={}),
                     dict(gpu_cap=1, gpu_cap_extra=dict(keep_empty=[2, 1])),
                     dict(gpu_cap=1, gpu_cap_extra=dict(extra, cpu_max=85)),
-                    dict(gpu_cap=1, gpu_cap_extra=dict(extra, more=1))):
+                    dict(gpu_cap=1, gpu_cap_extra=dict(extra, job_s=7200))):
             atomic(self.home / "local.json", bad)
             p = store.effective(self.db, self.home)
             self.assertEqual((p["gpu_cap"], p["local_error"]), (0, "invalid gpu_cap_extra"))
@@ -1292,18 +1292,44 @@ class RuntimeTests(unittest.TestCase):
         atomic(self.home / "local.json", dict(gpu_cap=1))
         self.assertNotIn("gpu_cap_state", store.effective(self.db, self.home))
 
-    def test_local_extra_card_opens_for_a_short_job(self):
+    def test_local_extra_card_opens_for_a_job_without_a_time_limit(self):
         self.gpus([0, 0, 0])
         atomic(self.home / "local.json", dict(gpu_cap=1, gpu_cap_extra=dict(keep_empty=[1], empty_s=1, cpu_max=1)))
-        self.submit(*[self.spec(jid, "sleep 60", time_limit_s=limit)
-                      for jid, limit in (("base", None), ("long", None), ("short", 3600))])
-        self.reaches("short", "running")
+        self.submit(*[self.spec(jid, "sleep 60") for jid in ("one", "two", "three")])
+        self.until(lambda: [self.state(jid) for jid in ("one", "two", "three")].count("running") == 2)
         state = self.call("status")["policy"]["gpu_cap_state"]
         self.assertEqual((state["leased"], state["max"]), (2, 2))
-        self.assertEqual(self.state("long"), "queued")
-        reason = store.jobs(self.db, "WHERE id=?", ("long",))[0]["blocked_reason"]
-        self.assertIn("2-card cap reached", reason)
+        waiting, = [jid for jid in ("one", "two", "three") if self.state(jid) == "queued"]
+        self.until(lambda: "2-card cap reached" in (
+            store.jobs(self.db, "WHERE id=?", (waiting,))[0]["blocked_reason"] or ""))
         self.until(lambda: list(store.meta(self.db, "gpu_cap_days").values())[0]["opened"] == 1)
+
+    def test_local_share_settings_and_state(self):
+        self.gpus([4096, 4096])
+        before = self.call("hello")["policy_hash"]
+        local = dict(gpu_cap=1, gpu_cap_share=dict(steady_s=1), gpu_cap_extra=dict(keep_empty=[0], empty_s=1))
+        atomic(self.home / "local.json", local)
+        self.submit(self.spec("beside", "sleep 60", res=dict(gpus=[1, 1], vram_mib=1024, cpus=1)),
+                    self.spec("large", "sleep 60"))
+        self.reaches("beside", "running")
+        p = self.call("status")["policy"]
+        self.assertEqual(p["gpu_cap_share"], dict(ours=0.2, others=0.6, steady_s=1))
+        self.assertEqual(len(p["gpu_share_state"]["steady"]), 2)
+        self.assertEqual(self.call("hello")["policy_hash"], before)
+        self.assertFalse({"gpu_cap_share", "gpu_share_state"} & set(read_json(self.home / "policy.json")))
+        self.assertEqual(self.state("large"), "queued")
+        self.until(lambda: "beside others gtb holds up to" in (
+            store.jobs(self.db, "WHERE id=?", ("large",))[0]["blocked_reason"] or ""))
+        total = self.call("status")["gpus"][0]["total_mib"]
+        self.assertLessEqual(max(c["sched_free_mib"] for c in self.call("status")["gpus"] if c["class"] == "ext"),
+                             0.2 * total - 1024)
+        for bad in (dict(gpu_cap_share={}), dict(gpu_cap=1, gpu_cap_share=[1]),
+                    dict(gpu_cap=1, gpu_cap_share=dict(ours=20)), dict(gpu_cap=1, gpu_cap_share=dict(others=0)),
+                    dict(gpu_cap=1, gpu_cap_share=dict(steady_s="1")), dict(gpu_cap=1, gpu_cap_share=dict(more=1))):
+            atomic(self.home / "local.json", bad)
+            p = store.effective(self.db, self.home)
+            self.assertEqual((p["gpu_cap"], p["local_error"]), (0, "invalid gpu_cap_share"))
+            self.assertNotIn("gpu_cap_share", p)
 
     def test_local_gpus_allowed_replaces_the_pushed_card_set(self):
         self.gpus([0, 0, 0])

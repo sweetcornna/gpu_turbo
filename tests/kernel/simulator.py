@@ -1,5 +1,5 @@
 from gpu_turbo.kernel import (account_gpus, account_host, extra_cards, oom_outcome,
-                              reconcile_card, record_peak, schedule)
+                              reconcile_card, record_peak, schedule, watch_others)
 
 
 DRIVER_RESERVED_MIB = 192
@@ -112,6 +112,9 @@ class Simulator:
         if self.policy.get("gpu_cap_extra"):
             self.policy["gpu_cap_state"] = extra_cards(self.before["gpus"], self.policy, self.policy.get(
                 "gpu_cap_state", {}), self.before["cpu"], now)
+        if self.policy.get("gpu_cap_share"):
+            self.policy["gpu_share_state"] = watch_others(
+                self.before["gpus"], self.policy, self.policy.get("gpu_share_state", {}), now)
         jobs = [j for j in self.jobs.values() if j["arrived_at"] <= now]
         state = dict(jobs=jobs, profiles=self.profiles, last_grant_at=self.last)
         result = schedule(state, self.before, self.policy, now)
