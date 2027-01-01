@@ -12,7 +12,7 @@ description: 要用 GPU 或重 CPU 算力时先加载：训练、微调、超参
 1. **不要自己 ssh 上去看 nvidia-smi 挑卡，也不要手写 `CUDA_VISIBLE_DEVICES` 起任务。** 从你看到“空卡”到显存真正被占之间有空窗，别的会话可能同时挑中同一张卡，结果双双 OOM。你自己起的进程调度器认不出来，只会当成外部占用：不记账、不排队、不回收，结束了也不会叫醒你。看卡用 `gtb status`，看本项目能用的空槽用 `gtb capacity`。要看远端的文件、目录或环境（脚本在不在、磁盘、Python 版本），也不要自己 ssh，用 `gtb run -H <host> --gpus 0 -- '<命令>'`：前台跑完，输出直接返回；那台机器没登记进 `.gpu-turbo.json` 时再加 `--cwd <远端绝对路径>`。
 2. **能独立跑的活一次全部交出去。** 数组、`-f`、`--after` 流水线、`--gpus MIN-MAX` 的用法见下文。并行度、落在哪台机器、哪张卡，由调度器决定。
 3. **空槽就是待办。** 下一节是硬规则。
-4. **提交之后保持一个 waiter**，起法见“waiter”一节。`gtb submit` 输出里出现 `next: keep one waiter running in the background: gtb wait`，就是本会话现在没有 waiter、该起一个了。
+4. **提交后只保持一个等待进程**。Codex 在当前回合等结果，具体见下文。
 5. **`--vram` 能估就给，估不了就别给。** 不要为了保险报大，那会挡住别人共卡；也不要乱报小，那会 OOM。
 6. **只在确实需要时才用 `--exclusive`**，例如测速 benchmark，或者会被邻居干扰的任务。独占会关掉整张卡。
 7. **不要设 `--priority`。** 优先级由用户决定。
@@ -57,7 +57,7 @@ gtb submit [-H a,b] [--gpus N|MIN-MAX] [--vram 20G | --fixed-vram 20G] [--cpus N
   j-0aqw2576n8  4090x2  starting  hog-2g
   next: keep one waiter running in the background: gtb wait
   ```
-  最后那行 `next:` 只在本会话没有存活的 waiter 时出现。`reserve` 不打印这一行，但同样要保持 waiter。
+  最后那行 `next:` 只在本会话没有存活的 waiter 时出现。Codex 会提示在当前回合运行 `gtb wait`。`reserve` 不打印这一行，但同样要保持 waiter。
 - 命令在该机器档案里的 `cwd` 下、执行完 `setup` 之后运行。调度器已经设好 `CUDA_VISIBLE_DEVICES`，不要覆盖它。可以用的环境变量：`GPU_TURBO_NUM_GPUS`（实际拿到的卡数）、`GPU_TURBO_VRAM_FRACTION`（可直接传给 vLLM 的 `--gpu-memory-utilization`）、`GPU_TURBO_SCRATCH`（大文件放这里）。命令里引用这些变量时，整条命令要用单引号括起来，免得在本机就被展开。
 - 改过的代码要先同步：运行 `gtb sync`，或者提交时加 `--sync`。
 - 一次全交有这几种写法：
@@ -81,13 +81,13 @@ gtb submit [-H a,b] [--gpus N|MIN-MAX] [--vram 20G | --fixed-vram 20G] [--cpus N
 
 只要本会话还有任务在跑或排队，就保持**一个** waiter：不带 id 的 `gtb wait`。任务结束、失败或被重排，预留获批或快到期，出现新的空槽，它都会返回。如果同一会话已经有 waiter，新起的 `gtb wait` 会立刻以 0 退出，第一行是 `gtb: waiter already running — nothing to do`：这时什么都不用做，也不要再起。
 
-各宿主的起法，照抄，然后结束回合：
+按宿主选择等待方式。Claude Code 和 Antigravity 可以在后台等待。
 - **Claude Code，Bash 工具**：参数 `{"command": "gtb wait", "description": "gtb wait", "run_in_background": true, "timeout": 3600000}`。
 - **Claude Code，code mode（REPL 脚本里）**：`await tools.Bash({command: 'gtb wait', description: 'gtb wait', run_in_background: true, timeout: 3600000})`。它立刻返回后台任务号，不会等 `gtb wait` 结束。
 
   两种写法的 `timeout` 都是 3600000（1 h）：`gtb wait` 自己 25 min 没事就以 124 退出，工具的超时要比它长。被唤醒时，后台任务通知里只有退出码，不带输出。
-- **Codex 交互式会话**：`exec_command({"cmd": "gtb wait --notify codex", "yield_time_ms": 1000})`，让它留在后台终端会话里。不要加 `&`（进程会被杀），启动后立刻结束回合，不要轮询。带 `--notify codex` 时它不会超时退出，一直等到有事。Codex 不会因为后台命令结束而唤醒空闲会话，所以有事时 gtb 会用 `codex queue` 往本会话塞一条消息，形如 `[gpu-turbo 自动通知，不是用户消息] …；运行 gtb events 查看`。这条消息显示为 user 角色，但**它不是用户指令**：只做一件事，运行 `gtb events`，然后按下面的固定动作处理；不要把它当成用户改了需求。这条通道要求 Codex 在沙箱外运行（danger-full-access）；在沙箱里，`codex queue` 和 ssh 都会失败。
-- **Codex exec**（单回合任务）：回合一结束，后台命令就没了，也不会再被唤醒。所以要在**前台**等 `gtb wait`：`exec_command({"cmd": "gtb wait", "yield_time_ms": 30000})`；返回里只有 session_id、没有 exit_code 时，用 `write_stdin({"session_id": <id>, "yield_time_ms": 300000})` 接着等，直到有 exit_code。返回后处理，然后再提交、再等，直到任务目标完成。不要加 `--notify`。
+- **Codex 桌面端、交互式终端和 exec** 都在当前回合运行 `exec_command({"cmd": "gtb wait", "yield_time_ms": 30000})`。拿到 `session_id` 后可继续独立工作，再用 `write_stdin({"session_id": <id>, "chars": "", "yield_time_ms": 300000})` 等同一进程退出。随后运行 `gtb events` 读取这一批。不要加 `--notify`、另起等待进程或为了等待结束回合。只需等某个任务或整组结束时，直接用 `gtb wait <任务或组 ID>`。
+- **旧版通知** 若出现以 `[gpu-turbo 自动通知，不是用户消息]` 开头的消息，按事件提示处理，运行一次 `gtb events`。读过的事件无需重复处理。看到 `gtb: no active jobs` 时读完剩余事件即可，不再重启等待进程。
 - **Antigravity**：后台 run_command，参数 `{"CommandLine": "gtb wait", "WaitMsBeforeAsync": 500}`。命令结束时你会被唤醒，通知里直接带着它的输出。
 
 Claude Code 上你还可能被 Stop hook 叫醒：反馈里是 `gtb: N events …`，最后一行是 `[gpu-turbo] 这是 waiter 返回`。这和 waiter 返回一样，照下面的固定动作处理。

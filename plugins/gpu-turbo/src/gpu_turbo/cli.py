@@ -12,7 +12,7 @@ import sys
 import time
 import traceback
 
-from .controller import api, local, placement, watch
+from .controller import api, local, output, placement, watch
 from .controller.client import Client, pump_agent
 from .controller.local import Failure, uid
 from .controller.transport import follow_requests, parallel
@@ -106,7 +106,7 @@ def parser():
     cmds["wait"].add_argument("ids", nargs="*")
     cmds["wait"].add_argument("--for", dest="until", choices=["started", "finished"], default="finished")
     cmds["wait"].add_argument("--timeout", type=duration)
-    cmds["wait"].add_argument("--notify", choices=["codex"])
+    cmds["wait"].add_argument("--notify", choices=["codex"], help="显式请求 Codex 终端唤醒。桌面端直接返回事件")
     cmds["cancel"].add_argument("ids", nargs="+")
     cmds["ps"].add_argument("--all", action="store_true")
     cmds["ps"].add_argument("--project")
@@ -329,7 +329,6 @@ def fleet_cmd(a, client):
 
 
 def wait_ids(a, client):
-    from .controller.output import waited
     end = None if a.timeout is None else time.monotonic() + a.timeout
     states = STARTED if a.until == "started" else FINISHED
     items = []
@@ -360,21 +359,34 @@ def wait_ids(a, client):
             preferred = h
     out = dict(jobs=[x["job"] for x in items])
     if not a.json:
-        out["wait_text"] = waited(items)
+        out["wait_text"] = output.waited(items)
     return out, exitcode(items[0]) if len(items) == 1 and a.until == "finished" else 0
 
 
-def notify(text):
+def notify(sid):
     thread = os.environ.get("CODEX_THREAD_ID")
+    # Desktop keeps queued messages in the user's composer even if the
+    # running turn has already read and handled the corresponding events.
+    if (os.environ.get("CODEX_APP_TOOLS_PIPE_PATH") or
+            os.environ.get("CODEX_INTERNAL_ORIGINATOR_OVERRIDE") == "Codex Desktop"):
+        return
     if thread:
+        with local.session(sid) as state:
+            if state.get("codex_notice") == thread or not any(
+                    api.actionable(e) for batch in state["unread"] for e in batch):
+                return
+            state["codex_notice"] = thread
         try:
             r = subprocess.run(["codex", "queue", "--thread", thread, "--message",
-                                "[gpu-turbo 自动通知，不是用户消息] " + text + "；运行 gtb events 查看"],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                "[gpu-turbo 自动通知，不是用户消息] 运行 gtb events 查看未读事件"],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=10)
             if r.returncode == 0:
                 return
-        except FileNotFoundError:
+        except (OSError, subprocess.TimeoutExpired):
             pass
+        with local.session(sid) as state:
+            state.pop("codex_notice", None)
     print("warning: codex queue 通知失败", file=sys.stderr)
 
 
@@ -392,6 +404,8 @@ def submit_cmd(a, client, ctx):
         if not a.json and a.array and len(batch) > 8:
             out["compact_array"] = True
         out["needs_waiter"] = not api.has_live_waiter(sid)
+        if not a.json and ctx["owner"]["agent"] == "codex":
+            out["foreground_wait"] = True
     if "error" in out:
         return out, 125
     if a.op == "run":
@@ -436,14 +450,14 @@ def cancel_cmd(a, client, sid):
 
 
 def job_cmd(a, client, sid):
-    h, item = client.info(a.id)
+    h, item = client.info(a.id, dependents=a.op == "info")
     jid = item["job"]["id"]
     if a.op == "info":
-        index = local.job_index()
+        index = local.job_index(ids=[jid, a.id], related=True)
         job = item["job"]
         item["dependencies"] = index.get(jid, {}).get("after", job["after"])
         item["dependents"] = sorted(set(item.get("dependents", [])) |
-                                    {key for key, row in index.items() if jid in row.get("after", [])})
+                                    set(index.get(jid, {}).get("dependents", [])))
         chain = list(reversed(item.get("chain", [jid])))
         prev = index.get(chain[-1], {}).get("prev") if len(chain) > 1 else job.get("prev")
         while prev:
@@ -475,12 +489,14 @@ def wait_cmd(a, client, ctx):
         try:
             timeout = 1500 if a.timeout is None and not a.notify else a.timeout
             events = api.wait_actionable(sid, ctx["project"], timeout)
+            if events and a.notify:
+                notify(sid)
         finally:
             api.clear_waiter(sid)
     finally:
         signal.signal(signal.SIGTERM, old_handler)
-    if events and a.notify:
-        notify(api.render(events).splitlines()[0])
+    if events is None:
+        return dict(message="gtb: no active jobs — check gtb events", events=[]), 0
     return dict(events=events), 0 if events else 124
 
 
@@ -559,6 +575,7 @@ def event_output(state, pages, show_all):
     elif batches and not state["last_batch"]:
         state["last_batch"] = batches[-1]
     batches.clear()
+    state.pop("codex_notice", None)
     if show_all:
         history = sorted((e for page in pages.values() for e in page), key=lambda e: (e["ts"], e["host"] or "", e["id"]))
         idle = [e for e in unread or state["last_batch"] if e["kind"] == "capacity.idle"]
@@ -567,7 +584,6 @@ def event_output(state, pages, show_all):
 
 
 def emit(a, out, code, idle, state):
-    from .controller import output
     if "pages" in out:
         out = event_output(state, out["pages"], a.all)
     body = "" if a.json else output.text(a.op, out)
@@ -603,6 +619,14 @@ def main(argv=None):
     try:
         with ExitStack() as following:
             return _main(argv, following)
+    except BrokenPipeError:
+        # The reader (e.g. head) already closed its pipe. Do not flush it
+        # again at interpreter exit or turn this into an internal error.
+        with open(os.devnull, "w") as sink:
+            for stream in (sys.stdout, sys.stderr):
+                if stream in (sys.__stdout__, sys.__stderr__) and stream is not None and not stream.closed:
+                    os.dup2(sink.fileno(), stream.fileno())
+        return 141
     except Exception as exc:
         path = local.paths()[1] / "controller.log"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -662,6 +686,8 @@ def _main(argv, following):
         else:
             emit(a, out, code, None, None)
         return code
+    except BrokenPipeError:
+        raise
     except (Failure, ValueError, OSError, subprocess.CalledProcessError) as exc:
         code = exc.code if isinstance(exc, Failure) else 2 if isinstance(exc, ValueError) else 125
         if as_json:

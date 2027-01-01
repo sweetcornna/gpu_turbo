@@ -3,6 +3,7 @@ import time
 
 from gpu_turbo import kernel
 from gpu_turbo.kernel.accounting import memory_ceiling
+from gpu_turbo.kernel.lifecycle import request_mib
 from gpu_turbo.node.rpc import normalize
 from . import local
 from .local import Failure
@@ -16,6 +17,8 @@ def weight(job, snap):
     r, p = job["res"], snap["policy"]
     cpus = snap["cpu"]["ncores"] - p["cpu_reserve"]
     mem = memory_ceiling(snap["mem"], p)
+    if p.get("mem_limit_mib") is not None:
+        mem = min(mem, p["mem_limit_mib"])
     requested = r["cpus"]
     if r["gpus"][0] and requested is None:
         host_slots = float("inf")
@@ -25,15 +28,20 @@ def weight(job, snap):
         host_slots = min(host_slots, mem // r["mem_mib"])
     if not r["gpus"][0] or host_slots <= 0:
         return max(0, host_slots)
-    need = r["vram_mib"]
-    cards = [c for c in snap["gpus"] if c["allowed"]]
+    need = request_mib(job, snap["profiles"])
+    # Temporary caps mark otherwise usable cards closed in a live snapshot.
+    allowed = p["gpus_allowed"]
+    cards = [c for c in snap["gpus"] if allowed is None or c["index"] in allowed]
     totals = [c["total_mib"] - p["vram_margin_mib"] for c in cards if c["total_mib"] is not None]
     fits = [n for n in totals if n >= (need or 0)]
     minimum = r["gpus"][0]
+    if p.get("gpu_cap") is not None and not p.get("local_error"):
+        maximum = p["gpu_cap"] + len((p.get("gpu_cap_extra") or {}).get("keep_empty", []))
+        if minimum > maximum:
+            return 0
     if len(fits) < minimum:
         # Unknown inventory gets one queue slot until the probe can establish its capacity.
         if not snap["gpus"]:
-            allowed = p["gpus_allowed"]
             return int(not snap.get("no_gpus") and (allowed is None or len(set(allowed)) >= minimum))
         return int(len(fits) + len(cards) - len(totals) >= minimum)
     gpu_slots = sum(1 if r["exclusive"] or not need else n // need for n in fits)
@@ -99,10 +107,13 @@ def place(client, specs, ctx, sync=False):
     sync_ids = {j["id"] for j in specs if j.pop("sync", sync)}
     names = sorted({h for spec in specs for h in spec["variants"]})
     snapshots = client.snapshots(names)
-    ready, held = [], []
+    ready, held, dependencies = [], [], {}
     for spec in specs:
         if spec["after"]:
-            parents = client.parents(spec["after"])
+            key = tuple(spec["after"])
+            if key not in dependencies:
+                dependencies[key] = client.parents(key, snapshots)
+            parents = dependencies[key]
             spec["after"] = list(parents)
             hosts = {h for h, _ in parents.values()}
             if len(hosts) != 1 or not hosts.issubset(spec["variants"]):
@@ -131,12 +142,15 @@ def place(client, specs, ctx, sync=False):
         entries.append((h, client.enqueue(h, "submit", routing=dict(routes, variants=deps) if deps else None, jobs=jobs)))
     for j in held:
         client.hold(j)
+    if specs[0]["group"]:
+        local.group_members(specs[0]["group"], specs)
     items = [dict(id=j["id"], status="held") for j in held]
     with local.session(ctx["session"]) as s:
         locations = s.setdefault("job_hosts", {})
         for h, batch in batches.items():
             locations.update((j["id"], h) for j in batch)
-        s["jobs"].extend(j["id"] for j in specs if j["id"] not in s["jobs"])
+        known = set(s["jobs"])
+        s["jobs"].extend(j["id"] for j in specs if j["id"] not in known)
         now = time.time()
         s.update(project=specs[0]["project"], cwd=ctx["cwd"], last_used=now, submitted_at=now, idle_acked=False)
     errors, touched = [], set()

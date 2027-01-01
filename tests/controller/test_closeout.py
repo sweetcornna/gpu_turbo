@@ -53,7 +53,7 @@ class FollowAndWait(ControllerFixture):
         pump = self.client.pump
         polls = []
 
-        def maintain():
+        def maintain(data, max_age):
             if first_scan.is_set():
                 self.t.emit("a", jid, "job.finished", state="succeeded")
                 second_tick.set()
@@ -78,7 +78,7 @@ class FollowAndWait(ControllerFixture):
             return rpc(host, request)
 
         with patch.object(api.time, "monotonic", side_effect=lambda: clock() + offset[0]), \
-                patch.object(self.client, "pump", side_effect=maintain), \
+                patch.object(api, "background_pump", side_effect=maintain), \
                 patch.object(self.t, "rpc", side_effect=receive):
             batch = api.wait_actionable("s", "p", 34)
         self.assertEqual([e["kind"] for e in batch], ["job.finished"])

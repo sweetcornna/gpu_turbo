@@ -100,7 +100,9 @@ class OutputTests(ControllerFixture):
         self.assertEqual([r[3] for r in rows], ["sweep-1", "sweep-2", "sweep-3", "sweep-9"])
         self.assertEqual({r[2] for r in rows}, {"queued"})
         self.assertRegex(body.splitlines()[0], r"g-\w+  9 jobs  a=\d+  b=\d+")
-        self.assertIn("next: keep one waiter running in the background: gtb wait", body)
+        hint = ("next: run gtb wait in this turn, then read gtb events" if local.identity(self.dir)[0] == "codex"
+                else "next: keep one waiter running in the background: gtb wait")
+        self.assertIn(hint, body)
         api.register_waiter("s", "wait")
         self.addCleanup(api.clear_waiter, "s")
         self.assertNotIn("next:", self.call("submit", "--", "true", as_json=False))

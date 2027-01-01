@@ -18,9 +18,8 @@ WAITER_CLAUDE = ("后台起 `gtb wait`，然后结束回合。Bash 工具的参�
                  "\"description\": \"gtb wait\", \"run_in_background\": true, \"timeout\": 3600000}`；"
                  "code mode 的 REPL 里：`await tools.Bash({command: 'gtb wait', description: 'gtb wait', "
                  "run_in_background: true, timeout: 3600000})`。它返回时你会被唤醒（通知里没有输出），只运行 `gtb events` 看详情。")
-WAITER_CODEX = ("用 `exec_command({\"cmd\": \"gtb wait --notify codex\", \"yield_time_ms\": 1000})` 开一个后台终端会话"
-                "（不要加 &，它不会超时退出），启动后立刻结束回合、不要轮询；"
-                "有事时 gtb 会用 codex queue 往本会话发一条自动通知。codex exec 单回合任务：改为在前台运行 `gtb wait`，返回后再继续。")
+WAITER_CODEX = ("在当前回合运行 `exec_command({\"cmd\": \"gtb wait\", \"yield_time_ms\": 30000})`。"
+                "若返回 session_id，用 write_stdin 等同一进程退出，再运行 `gtb events`。不要向聊天队列发消息。")
 WAITER_AGY = ("用后台 run_command 运行 `gtb wait`（参数 `{\"CommandLine\": \"gtb wait\", \"WaitMsBeforeAsync\": 500}`），"
               "然后结束回合；它结束时你会被唤醒并直接看到输出。")
 # pending_events 取走的批次已标为已展示；waiter 自己读到的批次没有，仍要经 gtb events 展示一次

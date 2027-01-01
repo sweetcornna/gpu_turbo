@@ -92,6 +92,11 @@ def content_hash():
     return hashlib.sha256(archive()).hexdigest()
 
 
+@lru_cache(maxsize=1)
+def remote_script():
+    return Path(__file__).with_name("remote.py").read_text()
+
+
 class Transport:
     def __init__(self, config):
         self.config = config
@@ -135,8 +140,7 @@ class Transport:
         raise Unreachable(host + ": non-JSON response")
 
     def remote(self, host, op, *args, data=b""):
-        script = Path(__file__).with_name("remote.py").read_text()
-        return self.json(host, shlex.join(["python3", "-c", script, op, *args]), data,
+        return self.json(host, shlex.join(["python3", "-c", remote_script(), op, *args]), data,
                          slots=CONTROL if op == "meta" else READ)
 
     def rpc(self, host, req):

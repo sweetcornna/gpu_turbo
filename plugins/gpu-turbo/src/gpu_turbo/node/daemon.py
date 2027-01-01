@@ -268,7 +268,13 @@ def reconcile_run(db, home, status, raw, nonces, j, r, seen, utils, now):
 
 
 def reconcile_queue(db, p, now, jobs):
-    states = dict(db.execute("SELECT id,state FROM jobs")) if any(j["state"] == "held" for j in jobs) else {}
+    # Live jobs and their direct predecessors are sufficient, even on nodes
+    # that have retained years of job history.
+    states = {j["id"]: j["state"] for j in jobs}
+    for parent in {pid for j in jobs if j["state"] == "held" for pid in j["after"]} - states.keys():
+        row = db.execute("SELECT state FROM jobs WHERE id=?", (parent,)).fetchone()
+        if row:
+            states[parent] = row[0]
     for j in jobs:
         if j["state"] not in ("held", "granted"):
             continue

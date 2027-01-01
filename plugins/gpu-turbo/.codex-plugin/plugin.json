@@ -1,6 +1,6 @@
 {
   "name": "gpu-turbo",
-  "version": "0.1.0",
+  "version": "0.2.26",
   "description": "GPU/CPU fleet scheduler for coding agents: submit jobs with gtb, it picks hosts and GPUs, shares cards, queues, wakes the agent, and pushes idle capacity.",
   "skills": "./skills/",
   "hooks": {

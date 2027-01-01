@@ -321,7 +321,12 @@ def package_hash():
 def list_jobs(db, a):
     history = a.get("history", 0)
     check(type(history) is int and history >= 0, "invalid history")
-    rows = store.jobs(db, "" if a.get("all") or history else "WHERE state IN " + store.LIVE)
+    if "ids" in a:
+        check(strings(a["ids"]), "invalid job IDs")
+        rows = [job for jid in dict.fromkeys(a["ids"]) for job in store.jobs(db, "WHERE id=?", (jid,))
+                if a.get("all") or history or job["state"] in store.LIVE_STATES]
+    else:
+        rows = store.jobs(db, "" if a.get("all") or history else "WHERE state IN " + store.LIVE)
     rows = [j for j in rows if all(j[k] == a[k] for k in ("session", "project", "group") if k in a)]
     if history:
         ended = dict(db.execute("SELECT job,max(ts) FROM events WHERE kind IN "
@@ -423,9 +428,11 @@ def read_op(db, home, op, a, p):
             for r in runs:
                 del r["nonce"], r["launch"]
                 r["peaks"] = json.loads(r["peaks"])
-            candidates = store.jobs(db, "WHERE data LIKE ?", ("%" + json.dumps(j["id"]) + "%",))
-            dependents = [other["id"] for other in candidates if j["id"] in other["after"]]
-            return dict(job=j, runs=runs, leases=ls, dependents=dependents)
+            item = dict(job=j, runs=runs, leases=ls)
+            if a.get("dependents", True):
+                candidates = store.jobs(db, "WHERE data LIKE ?", ("%" + json.dumps(j["id"]) + "%",))
+                item["dependents"] = [other["id"] for other in candidates if j["id"] in other["after"]]
+            return item
         if op == "report":
             since = a.get("since", 0)
             check(number(since), "invalid since")

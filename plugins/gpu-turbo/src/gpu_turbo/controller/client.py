@@ -118,7 +118,7 @@ class Client:
             return
         variants = {h: variant for h, variant in spec["variants"].items() if h in self.hosts}
         if not variants:
-            return
+            raise Failure(spec["id"] + ": no configured destination for held job")
         job = dict(spec, after=[], variants=variants)
         try:
             host, = placement.plan(self, [job], snapshots)
@@ -186,7 +186,7 @@ class Client:
                     any(j.get("status") not in ("accepted", "duplicate", "rejected") for j in result["jobs"])):
                 raise Failure("incomplete submit response；已记入 outbox，不要重新提交")
             by_id = {j["id"]: j for j in specs}
-            located = []
+            located, owners = [], {}
             for item in result["jobs"]:
                 spec = by_id[item["id"]]
                 if item["status"] == "rejected" and "successor" in item:
@@ -198,14 +198,19 @@ class Client:
                     if not spec.get("prev"):
                         local.outcomes(spec, record["host"], "rejected", item["reason"])
                 else:
-                    with local.session(spec["owner"]["session"]) as session:
+                    host = item.get("host", record["host"])
+                    job = dict(spec, host=host)
+                    located.append(job)
+                    owners.setdefault(spec["owner"]["session"], []).append(job)
+            for sid, jobs in owners.items():
+                with local.session(sid) as session:
+                    for spec in jobs:
                         hosts = session["submitted_hosts"].setdefault(spec["project"], [])
-                        host = item.get("host", record["host"])
+                        host = spec["host"]
                         session.setdefault("job_hosts", {})[spec["id"]] = host
-                        session["submitted_at"] = time.time()
-                        located.append(dict(spec, host=host))
                         if host not in hosts:
                             hosts.append(host)
+                    session["submitted_at"] = time.time()
             local.clear_rejections([j["id"] for j in located])
             local.job_index(located)
             if snapshots is not None:
@@ -344,18 +349,28 @@ class Client:
     def targets(self, ids):
         for target in ids:
             if target.startswith("g-"):
-                for host, job in self.group(target):
-                    yield job["id"], host
+                members = local.group_members(target)
+                if members is not None:
+                    for jid in members:
+                        yield jid, None
+                else:
+                    for host, job in self.group(target):
+                        yield job["id"], host
             else:
                 yield target, None
 
-    def parents(self, targets):
+    def parents(self, targets, snapshots):
         resolved, pending = {}, self.local_jobs()
-        for jid, _ in self.targets(targets):
+        active = {j["id"]: (h, j) for h, snap in snapshots.items() for j in snap.get("jobs", [])
+                  if j["state"] not in ("migrating", "moved")}
+        for jid, preferred in self.targets(targets):
             if jid in pending and pending[jid]["state"] != "rejected":
                 host, job = None, pending[jid]
+            elif jid in active:
+                # The node checks the dependency again in the submit transaction.
+                host, job = active[jid]
             else:
-                host, job = self.dependency(jid)
+                host, job = self.dependency(jid, preferred)
             resolved[job["id"]] = host, job
         return resolved
 
@@ -484,11 +499,23 @@ class Client:
             snaps = parallel(self.hosts, self.status)
             model = {h: dict(s, jobs=list(s.get("jobs", []))) for h, s in snaps.items()}
             parents = {}
-            if any(r.get("state") == "held" for _, r in entries):
-                pages = parallel([h for h, s in snaps.items() if s.get("deployed")],
-                                 lambda h: self.read(h, "list", all=True))
+            needs = {jid for _, r in entries if r.get("state") == "held"
+                     for spec in r["request"]["args"]["jobs"] for jid in spec["after"]}
+            if needs:
                 parents = self.local_jobs()
-                parents.update((j["id"], j) for page in pages.values() for j in page.get("jobs", []))
+                parents.update((j["id"], j) for s in snaps.values() for j in s.get("jobs", []))
+                # Only fetch predecessors missing from the live snapshots.
+                # A move can introduce another ID on a different node.
+                seen = set()
+                while needs:
+                    seen.update(needs)
+                    missing = needs - parents.keys()
+                    if missing:
+                        pages = parallel([h for h, s in snaps.items() if s.get("deployed")],
+                                         lambda h: self.read(h, "list", all=True, ids=sorted(missing)))
+                        parents.update((j["id"], j) for page in pages.values() for j in page.get("jobs", []))
+                    needs = {parents[jid]["successor"] for jid in needs if jid in parents and
+                             parents[jid]["state"] in ("migrating", "moved")} - seen
             for entry in entries:
                 if entry[1]["host"] is not None and entry[1]["host"] not in self.hosts:
                     continue
@@ -518,7 +545,8 @@ class Client:
                         moves.append(e)
                 if events:
                     heads[h] = events[-1]["id"]
-            index = local.job_index(routes + [j for s in snaps.values() for j in s.get("jobs", [])])
+            index = local.job_index(routes + [j for s in snaps.values() for j in s.get("jobs", [])],
+                                    ids=[e["job"] for e in moves])
             for event in moves:
                 jid = event["job"]
                 while index.get(jid, {}).get("successor") in index:
@@ -527,14 +555,14 @@ class Client:
                     local.replace_jobs(event["session"], {event["job"]}, jid, index[jid]["host"])
             local.update_snapshots(snaps, requested_at, heads)
 
-    def info(self, jid, preferred=None, dependency=False):
+    def info(self, jid, preferred=None, dependency=False, dependents=False):
         local_job = self.local_jobs().get(jid)
         if local_job:
             check_host = local_job["state"] == "rejected" or local_job.get("prev")
             if not check_host or local_job["host"] not in self.hosts:
                 return None, dict(job=local_job, runs=[], leases=[])
             preferred = preferred or local_job["host"]
-        index = local.job_index()
+        index = local.job_index(ids=[jid])
         original, chain = jid, []
         while index.get(jid, {}).get("successor") in index:
             chain.append(jid)
@@ -557,7 +585,7 @@ class Client:
         if h not in self.hosts:
             raise Failure("host %s for %s is no longer in fleet.json" % (h, jid))
         try:
-            item = self.read(h, "info", id=jid)
+            item = self.read(h, "info", id=jid, dependents=dependents)
         except RPCError as exc:
             if local_job and exc.kind == "invalid_request" and str(exc) == "unknown job " + jid:
                 return None, dict(job=local_job, runs=[], leases=[])
@@ -574,7 +602,7 @@ class Client:
                     break
                 raise Unreachable("unknown destination " + j["to"])
             try:
-                next_item = self.read(j["to"], "info", id=j["successor"])
+                next_item = self.read(j["to"], "info", id=j["successor"], dependents=dependents)
             except Unreachable:
                 if dependency:
                     local.job_index([dict(id=j["successor"], host=j["to"])])

@@ -40,6 +40,10 @@ def background_pump(data, max_age):
             if not stamp.exists() or time.time() - stamp.stat().st_mtime > 20:
                 stamp.touch()
                 gtb = Path(__file__).resolve().parents[3] / "bin/gtb"
+                # A plugin update can remove the old cache directory while
+                # its waiter is still running. The installed launcher is stable.
+                if not gtb.is_file():
+                    gtb = Path.home() / ".local/bin/gtb"
                 subprocess.Popen([str(gtb), "pump"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL, start_new_session=True)
 
@@ -87,14 +91,16 @@ def consume(state, pages, idle=None):
                 state.setdefault("deferred_terminals", []).append(e)
             if delivery != "notify":
                 continue
-        batch.append(e)
+        # Progress advances the cursor. The node retains the full history
+        # for events --all, so do not rewrite it on every waiter heartbeat.
+        if actionable(e):
+            batch.append(e)
     if idle:
         batch.append(dict(kind="capacity.idle", data=idle))
         remember_idle(state, idle)
     if batch:
         state["unread"].append(batch)
-        if any(actionable(e) for e in batch):
-            state["last_batch"] = batch
+        state["last_batch"] = batch
     state["cursors"].update(cursors)
     return batch
 
@@ -103,6 +109,8 @@ def foreground_seen(state, ids):
     if not ids:
         return
     state["foreground_seen"] = sorted(set(state.get("foreground_seen", [])).union(ids))
+    for jid in ids:
+        state.get("job_hosts", {}).pop(jid, None)
 
     def remaining(batch):
         return [e for e in batch if not (terminal_event(e) and e["job"] in ids)]
@@ -123,11 +131,9 @@ def pending_events(session):
     pages = inbox(session)
     with local.session(session) as state:
         batch = consume(state, pages)
-        shown = [e for e in batch if actionable(e)]
-        if shown:
+        if batch:
             state["unread"].pop()
-            state["last_batch"] = batch
-        return shown
+        return batch
 
 
 def capacity(project, session=None, hosts=None):
@@ -164,6 +170,10 @@ def has_active_jobs(session):
         # StopWaiter may start before the first snapshot following submission arrives.
         if host not in data["hosts"] or data["requested"][host] < state["submitted_at"]:
             return True
+    return pending_submission(session)
+
+
+def pending_submission(session):
     outbox = local.paths()[1] / "outbox"
     with local.lock(outbox / ".lock"):
         return any(j["owner"]["session"] == session for p in outbox.glob("*.json")
@@ -232,11 +242,15 @@ def fresh_events(client, sid):
 def session_events(client, sid, history):
     with local.session(sid, save=False) as state:
         cursors = dict(state["cursors"])
-        used = {h for hosts in state["submitted_hosts"].values() for h in hosts}
-    snaps = local.cache()["hosts"]
-    used.update(h for h, snap in snaps.items() if any(j["session"] == sid for j in snap.get("jobs", [])))
-    hosts = set(client.hosts).intersection(used | set(cursors))
+    hosts = session_hosts(client, state, local.cache()["hosts"])
     return _read_events(client, sid, {} if history else cursors, hosts)
+
+
+def session_hosts(client, state, snaps):
+    used = {h for hosts in state["submitted_hosts"].values() for h in hosts}
+    used.update(state.get("job_hosts", {}).values())
+    used.update(h for h, snap in snaps.items() if any(j["session"] == state["session"] for j in snap.get("jobs", [])))
+    return set(client.hosts).intersection(used | set(state["cursors"]))
 
 
 def _read_events(client, sid, cursors, hosts):
@@ -309,9 +323,13 @@ def wait_actionable(session, project, timeout_s):
                     polling.add(h)
                     threading.Thread(target=poll, args=(h, state["cursors"].get(h, 0)), daemon=True).start()
             if tick:
-                client.pump()
                 data = local.cache()
-                hosts = [h for h in client.hosts if data["hosts"].get(h, {}).get("deployed")]
+                # Fleet maintenance can take longer than a short job. Never
+                # block its completion on an unrelated host's SSH timeout.
+                background_pump(data, 20)
+                hosts = session_hosts(client, state, data["hosts"])
+                if not hosts and not state["jobs"]:
+                    hosts = [h for h in client.hosts if data["hosts"].get(h, {}).get("deployed")]
                 pages = _read_events(client, session, state["cursors"], hosts)
             followed = {jid for ids in state.get("following", {}).values() for jid in ids}
             finished = {h for h, events in pages.items() if h in client.hosts and any(
@@ -327,11 +345,15 @@ def wait_actionable(session, project, timeout_s):
                         return []
                     s["waiter"]["heartbeat"] = time.time()
                 batch = consume(s, pages, reportable(s, idle) if idle else None)
-                shown = [e for e in batch if actionable(e)]
-                if shown:
-                    return shown
+                if batch:
+                    return batch
             if time.monotonic() >= end:
                 return []
+            # A concurrent foreground wait, events command or prompt hook
+            # may already have delivered the last terminal event.
+            if (s["jobs"] and s.get("job_hosts") == {} and not s.get("deferred_terminals")
+                    and not pending_submission(session) and not session_state(session).get("job_hosts")):
+                return None
             if pages:
                 pages = {}
                 continue

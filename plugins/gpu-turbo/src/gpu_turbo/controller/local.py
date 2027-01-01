@@ -1,4 +1,4 @@
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import fcntl
 import hashlib
 import json
@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import socket
 import secrets
+import sqlite3
 import time
 
 from gpu_turbo.node.common import DEFAULTS, atomic, check, policy, read_json
@@ -338,22 +339,77 @@ def clear_rejections(ids):
                 atomic(path, records)
 
 
-def job_index(rows=()):
-    path = paths()[1] / "cache/job-index.json"
-    with lock(path.with_suffix(".lock")):
-        index = read_json(path) if path.exists() else {}
-        for j in rows:
-            entry = index.setdefault(j["id"], {})
-            if j.get("host"):
-                entry["host"] = j["host"]
-            for key in ("after", "prev", "successor"):
-                if j.get(key):
-                    entry[key] = j[key]
+def _index_rows(db, rows):
+    for j in rows:
+        jid = j["id"]
+        db.execute("""INSERT INTO routes VALUES (?,?,?,?)
+                      ON CONFLICT(id) DO UPDATE SET host=coalesce(excluded.host,host),
+                        prev=coalesce(excluded.prev,prev), successor=coalesce(excluded.successor,successor)
+                      WHERE (excluded.host IS NOT NULL AND host IS NOT excluded.host)
+                         OR (excluded.prev IS NOT NULL AND prev IS NOT excluded.prev)
+                         OR (excluded.successor IS NOT NULL AND successor IS NOT excluded.successor)""",
+                   (jid, j.get("host"), j.get("prev"), j.get("successor")))
+        # A held job's original dependencies survive dispatch with after=[].
+        if j.get("after"):
+            db.execute("DELETE FROM deps WHERE child=?", (jid,))
+            db.executemany("INSERT INTO deps VALUES (?,?,?)",
+                           ((jid, i, parent) for i, parent in enumerate(j["after"])))
+
+
+def job_index(rows=(), *, ids=(), related=False):
+    """Update only changed routes. Read the requested migration chains in one snapshot."""
+    path = paths()[1] / "cache/job-index.sqlite3"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(str(path), timeout=30)) as db, db:
+        if not db.execute("PRAGMA user_version").fetchone()[0]:
+            path.chmod(0o600)
+            db.execute("BEGIN IMMEDIATE")
+            if not db.execute("PRAGMA user_version").fetchone()[0]:
+                db.execute("CREATE TABLE routes(id TEXT PRIMARY KEY, host TEXT, prev TEXT, successor TEXT)")
+                db.execute("CREATE TABLE deps(child TEXT, seq INTEGER, parent TEXT, PRIMARY KEY(child,seq))")
+                db.execute("CREATE INDEX parents ON deps(parent)")
+                legacy = path.with_suffix(".json")
+                if legacy.exists():
+                    _index_rows(db, (dict(entry, id=jid) for jid, entry in read_json(legacy).items()))
+                db.execute("PRAGMA user_version=1")
+        elif rows or ids:
+            db.execute("BEGIN IMMEDIATE" if rows else "BEGIN")
+        _index_rows(db, rows)
+        if not ids:
+            return {}
         hosts = configured_hosts()
-        index = {jid: entry for jid, entry in index.items() if not entry.get("host") or entry["host"] in hosts}
-        if rows:
-            atomic(path, index)
+        index, visited, todo = {}, set(), list(ids)
+        while todo:
+            jid = todo.pop()
+            if jid in visited:
+                continue
+            visited.add(jid)
+            row = db.execute("SELECT host,prev,successor FROM routes WHERE id=?", (jid,)).fetchone()
+            if not row or row[0] and row[0] not in hosts:
+                continue
+            entry = index[jid] = {k: v for k, v in zip(("host", "prev", "successor"), row) if v}
+            if row[2]:
+                todo.append(row[2])
+            if related:
+                if row[1]:
+                    todo.append(row[1])
+                parents = [r[0] for r in db.execute("SELECT parent FROM deps WHERE child=? ORDER BY seq", (jid,))]
+                if parents:
+                    entry["after"] = parents
+                entry["dependents"] = [child for child, host in db.execute(
+                    "SELECT child,host FROM deps JOIN routes ON child=id WHERE parent=?", (jid,))
+                    if not host or host in hosts]
         return index
+
+
+def group_members(group, jobs=None):
+    # Only the submitting controller knows the complete set, including held
+    # and undelivered members. Store original IDs so moves resolve normally.
+    path = paths()[1] / "cache/groups" / (digest(group) + ".json")
+    if jobs is None:
+        return read_json(path) if path.exists() else None
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic(path, [j["id"] for j in jobs])
 
 
 def update_snapshots(hosts, requested_at, heads=None):

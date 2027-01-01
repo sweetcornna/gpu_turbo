@@ -92,8 +92,14 @@ gtb submit --after g-example --gpus 0 --cpus 4 --mem 8G -- python summarize.py
 插件副本另行更新，清单版本与节点版本独立。安装命令可由 `gtb install --agent claude`、`--agent codex` 或 `--agent agy` 打印。更新后用 `diff -rq plugins/gpu-turbo <副本目录>` 核对实际内容。
 
 - **Claude Code** 使用 `claude plugin marketplace update gpu-turbo` 和 `claude plugin update gpu-turbo@gpu-turbo`，再重启会话。调试可用 `claude --plugin-dir` 加载检出目录。
-- **Codex** 使用 `codex plugin add gpu-turbo@gpu-turbo`，确认 hooks 已信任，并核对会话能否执行 SSH 和 `codex queue`。需要持续等待时用 `gtb wait --notify codex`。
+- **Codex** 使用 `codex plugin add gpu-turbo@gpu-turbo`，确认 hooks 已信任，会话可以执行 SSH。在当前回合运行 `gtb wait`，返回后用 `gtb events` 一次读取未读事件。桌面端兼容旧命令 `gtb wait --notify codex`，结果直接返回终端，不向聊天队列发消息。交互式终端仍可显式开启唤醒，同一会话在读取事件前只提醒一次。
 - **Antigravity** 使用 `agy plugin install /path/to/repo/plugins/gpu-turbo`，检查副本中的 `bin/gtb` 和 `src/`。
+
+### 0.2.26 升级说明
+
+保留版本 1 的通信协议、命令行参数和节点数据库格式。旧控制端可继续使用新节点。新控制端遇到旧节点时仍按上表自动升级。部署只交接调度进程，原有任务继续运行。
+
+本地首次使用作业索引时，GTB 将旧的 `cache/job-index.json` 导入 `cache/job-index.sqlite3`，保留原文件。升级后的新增记录只写入 SQLite。新提交的数组和文件批次会在提交端保存完整成员列表。旧批次和跨控制端查询仍需访问全阵列来确认成员。
 
 ## 排错与测试
 

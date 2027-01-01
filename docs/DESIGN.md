@@ -28,7 +28,11 @@
 3. **跨机自动落位 + 搬迁**：项目档案（§9.2）让任务成为 floating。提交时 controller 在各机快照上用同一份 kernel 模拟分发；之后别的机器先空出来就搬过去（§8.4）。
 4. **默认共卡；不知道多大就先占后让**：声明了 `--vram` 按声明记账；没声明的先用画像，没有画像就拿走一张卡当时的全部可用显存，稳定后把预留缩到实测峰值附近（§6.4）。
 5. **授予即启动**：batch 任务自带命令，卡空出来直接起。只有 reserve 需要 agent 认领，认领有 TTL。
-6. **主动推送**（§10.2）：每条 gtb 输出的末尾带一行“你的项目现在还能用的空槽”；会话级 `gtb wait` 在“任务结束 / 预留获批 / 出现本项目可用空槽”时返回并唤醒 agent；Stop hook 在本会话用过 gtb 且有空槽时拦一次，要求把剩余工作交完或明确说没有了。推送里带 `blocked_reason`（例如“空的是 24G，你排队的任务要 40G”），促使 agent 调整任务形态；也带“尚未建档的空闲机器”。
+6. **主动推送**（§10.2）：每条 gtb 输出的末尾带一行“你的项目现在还能用的空槽”；会话级 `gtb wait` 在会话文件中登记进程号、启动时间和心跳。心跳超过 90 秒视为失效。已有等待进程时返回 `gtb: waiter already running — nothing to do`，退出码为 0。收到 SIGTERM 或正常退出时清除登记。默认超时为 25 分钟，超时退出码为 124。已提交的作业全部处理完，且没有待投递或延后展示的结果时，等待进程可以直接返回 `gtb: no active jobs`。
+
+等待进程只保存待处理事件，进度事件推进游标，完整历史可用 `gtb events --all` 查询。未读事件和游标一起提交。前台读过的终态、本会话主动取消或释放的终态、hook 已展示的批次不再提醒。`gtb events` 输出成功后清空已展示的批次。没有未读事件时重印最近一批并标记 `(already shown)`。空槽按签名去重，冷却 30 分钟，本会话确认后暂停提示至下次提交。
+
+Codex 默认在当前回合等待。保留旧参数 `--notify codex` 和它的无默认超时行为。桌面端直接向终端返回事件。交互式终端显式请求唤醒时，每个会话保留一个未读提醒，下一次成功执行 `gtb events` 后允许再次唤醒。
 7. **占而不用自动回收**：§6.6。
 8. **公平但不留空**：同优先级内按项目轮转，工作守恒（§7.1）。
 9. **账本暴露浪费**：`gtb report` 给出“队列为空时的空闲 GPU 小时”“预留显存 vs 峰值显存”，任务结束事件带 `reserved / peak` 和下次该填的 `--vram`。
@@ -480,7 +484,7 @@ gtb install [--agent claude|codex|agy|all] [--apply]   写本地启动脚本，�
 
 输出约定：人读文本；`--json` 时 stdout 只有一个 JSON 对象，空槽信息放在它的 `idle` 字段里（附录 A.2）。文本模式下，本项目有可用空槽时，这些命令的输出末尾加一行空槽提示（IDLE 行）：`submit`、`run`、`reserve`、`status`、`capacity`、`wait`、`events`、`ps`、`cancel`、`release`；`logs`、`info`、`report`、`sync`、`pump`、`idle`、`fleet`、`hook`、`install` 不加、也不为它做任何探测。提示只用 60 s 内的本地缓存；过期时只刷新“本项目已建档或本会话用过的、已部署的机器”，并行、总预算 3 s。“未建档机器 …”一行只出现在 `capacity`、`status` 和空槽提醒里。针对单个任务的命令（`logs`、`info`、`wait <id>`、`cancel <id>`）只联系该任务所在的机器。
 
-事件的呈现：默认只呈现、也只因这些事件唤醒——任务到达终态、被重排（requeued）、reserve 获批、lease 即将到期 / 已到期、`job.idle`、`gpu.overcommit`、空槽；batch 任务的 queued / granted / started / moved 只推进游标。终态用各自的词（FINISHED / FAILED / OOM / LOST / TIMEOUT / CANCELLED），失败类下一行给 `next: gtb logs <id> --tail 100`。显存建议 = 每卡最高峰值 ×1.15 + 512 MiB 向上取整到 1G；它比预留小 2G 及以上、或任务未声明显存且已有峰值时，下一行给 `hint: next time pass --vram <N>G`。没有值的字段不打印。`gtb submit` 每个任务一行（`<id>  <host 或 held/undelivered>  <state>  <name>`，数组超过 8 个时折叠），本会话没有存活的 waiter 时再加一行 `next: keep one waiter running in the background: gtb wait`。
+事件的呈现：默认只呈现、也只因这些事件唤醒——任务到达终态、被重排（requeued）、reserve 获批、lease 即将到期 / 已到期、`job.idle`、`gpu.overcommit`、空槽；batch 任务的 queued / granted / started / moved 只推进游标。终态用各自的词（FINISHED / FAILED / OOM / LOST / TIMEOUT / CANCELLED），失败类下一行给 `next: gtb logs <id> --tail 100`。显存建议 = 每卡最高峰值 ×1.15 + 512 MiB 向上取整到 1G；它比预留小 2G 及以上、或任务未声明显存且已有峰值时，下一行给 `hint: next time pass --vram <N>G`。没有值的字段不打印。`gtb submit` 每个任务一行（`<id>  <host 或 held/undelivered>  <state>  <name>`，数组超过 8 个时折叠），本会话没有存活的 waiter 时提示相应宿主的等待方式。
 
 会话级 `gtb wait`：启动时在会话文件里登记 `waiter`（pid、起始时间、心跳），已有存活的 waiter 就立刻以 0 退出，第一行写明 `gtb: waiter already running — nothing to do`；退出（含收到 SIGTERM）时清除登记。waiter 是否存活按心跳判断（心跳超过 90 s 没更新即视为已死）。默认超时 25 min，超时无事以 124 退出（skill 规定 124 就直接重启它）；带 `--notify codex` 时不设默认超时（Codex 不会因后台命令退出而被唤醒，超时退出等于 waiter 悄悄消失）。输出的第一行是一句摘要（如 `gtb: 2 events (j-12 finished; idle: l40 GPU0,1). Details below / gtb events`），随后是完整事件；每一批同时追加到会话文件的“未展示”队列（Claude Code 的后台任务通知不带 stdout）。`gtb events` 打印全部未展示的批次并标为已展示；没有未展示的就写 `no unread events` 并重印最近一批、标明 `(already shown)`。任何路径（wait、hook、events）取到的事件都先进这个队列再推进游标，所以不会被后到的事件覆盖。hook 注入给 agent 的那一批（`pending_events`）在同一次写入里标为已展示——agent 已经在上下文里看到它，`gtb events` 不再把它当未读重印。同理，本会话在前台已经看到结果的事不再作为事件叫醒它：`gtb run` / `gtb wait <id>` 跟随到结束的任务、本会话自己 `cancel` / `release` 的任务，其终态事件直接标为已展示。长轮询返回的事件都不需要处理时立即重新长轮询，不等下一个 30 s 周期。`--notify codex`：有事件时另外执行 `codex queue --thread "$CODEX_THREAD_ID" --message "[gpu-turbo 自动通知，不是用户消息] <摘要>；运行 gtb events 查看"`（Codex 的空闲会话不会被后台命令唤醒）。返回条件：本会话的任务结束 / 失败 / 被重排，预留获批或即将到期，或者出现了**上次没报过的**本项目可用空槽（按空槽签名去重，另有 30 min 冷却；会话 ack 过则不报）。返回前推进本会话的事件游标。持续存在的同一批空槽不会让它反复立即返回。
 
@@ -526,7 +530,7 @@ tests/{kernel,node,e2e,hooks}/   tools/build_pyz.py   docs/
 
 | | Claude Code | Codex | Antigravity |
 |---|---|---|---|
-| 主通道 | 后台 Bash 跑 `gtb wait`（空闲会话会被唤醒；通知不带 stdout → 运行 `gtb events`） | 交互式：后台终端会话跑 `gtb wait --notify codex`（不能用 `&`）；`codex exec`：单回合，前台跑 `gtb wait` 等完再继续 | 后台 run_command 跑 `gtb wait`（会唤醒，通知带 stdout） |
+| 主通道 | 后台 Bash 跑 `gtb wait`（空闲会话会被唤醒；通知不带 stdout → 运行 `gtb events`） | 在当前回合跑 `gtb wait`，用 `write_stdin` 继续等同一个进程 | 后台 run_command 跑 `gtb wait`（会唤醒，通知带 stdout） |
 | 兜底 | Stop 的 `asyncRewake` hook 充当 waiter | — | — |
 | 会话 id | `CLAUDE_CODE_SESSION_ID` | `CODEX_THREAD_ID`（hook 里取 stdin 的 `session_id`） | `ANTIGRAVITY_CONVERSATION_ID` |
 | hook 配置 | `hooks/hooks.json`，命令写 `"${CLAUDE_PLUGIN_ROOT}/bin/gtb" hook --host claude <Event>` | `.codex-plugin/plugin.json` 内联（必须内联，否则 Codex 会去加载 Claude 的 `hooks/hooks.json`），命令写 `"${PLUGIN_ROOT}/bin/gtb" hook --host codex <Event>` | 插件根目录 `hooks.json`，命令写 `sh ./bin/gtb hook --host agy <Event>`（不依赖可执行位）；不注册 PreToolUse（agy 的 PreToolUse 只能做权限决定，无法注入提示），该规则放在 `rules/AGENTS.md` |
@@ -692,7 +696,7 @@ render(events) -> str                             # 与 gtb wait 相同的人读
 
 | | Claude Code | Codex | Antigravity |
 |---|---|---|---|
-| 后台命令结束唤醒空闲会话 | 会（code mode 也会），通知不带 stdout | **不会**；用 `codex queue --thread` 自唤醒（须在沙箱外） | 会，通知带 stdout |
+| 后台命令结束唤醒空闲会话 | 会（code mode 也会），通知不带 stdout | 默认在当前回合等待，终端可显式启用唤醒 | 会，通知带 stdout |
 | 插件 `bin/` 在模型 shell 的 PATH 上 | 在；hook 进程里不在 | 未证实 | 工作区插件不在；已安装插件未证实 |
 | hook 注入 | `additionalContext` | `additionalContext` | `injectSteps` |
 | 拦截停下 | `{"decision":"block"}` | `{"decision":"block"}` | `{"decision":"continue"}` |

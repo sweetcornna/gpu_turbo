@@ -90,6 +90,13 @@ def events_text(events):
     return "\n".join(["gtb: %d events (%s). Details below / gtb events" % (len(events), ", ".join(summary))] + details)
 
 
+def blocked_reason(job):
+    if job.get("blocked_reason"):
+        return job["blocked_reason"]
+    if job["state"] == "held":
+        return "waiting for dependencies " + joined(job["after"])
+
+
 def status(hosts):
     lines = []
     now = time.time()
@@ -131,7 +138,7 @@ def status(hosts):
             lines.append("  QUEUE")
             for j in queued:
                 lines.append("    %s (%s) wait=%s%s" % (j["id"], j["name"], age(now - j["queued_at"]),
-                                                      field("blocked_reason", j.get("blocked_reason"))))
+                                                      field("blocked_reason", blocked_reason(j))))
     return "\n".join(lines)
 
 
@@ -150,7 +157,10 @@ def submissions(out):
     if out.get("error"):
         lines.append("gtb: " + out["error"])
     if out.get("needs_waiter"):
-        lines.append("next: keep one waiter running in the background: gtb wait")
+        if out.get("foreground_wait"):
+            lines.append("next: run gtb wait in this turn, then read gtb events")
+        else:
+            lines.append("next: keep one waiter running in the background: gtb wait")
     return "\n".join(lines)
 
 
@@ -168,7 +178,7 @@ def jobs_table(out):
         reserved, peak = allocation(j, leases)
         if j["state"] == "running" and peak:
             reserved += " (peak " + peak + ")"
-        notes = [j.get("reason") or j.get("blocked_reason"), "was " + j["prev"] if j.get("prev") else None]
+        notes = [j.get("reason") or blocked_reason(j), "was " + j["prev"] if j.get("prev") else None]
         cards = [l["gpu_index"] for l in leases] or j.get("gpus", [])
         rows.append([j["id"], j["name"], j.get("host") or "-", j["state"], joined(cards) or "-", reserved or "-",
                      age(j.get("ended_at", time.time()) - j["enqueued_at"]), " · ".join(filter(None, notes))])
@@ -185,7 +195,7 @@ def job_info(out):
     j = out["job"]
     label = j["id"] + (" (was %s)" % out["was"] if out.get("was") else "")
     lines = [label + " (" + j["name"] + ")", "status=" + j["state"] + field("host", j.get("host")) +
-             field("project", j["project"]) + field("blocked_reason", j.get("blocked_reason")) + field("reason", j.get("reason"))]
+             field("project", j["project"]) + field("blocked_reason", blocked_reason(j)) + field("reason", j.get("reason"))]
     current = latest_leases(out["leases"])
     reserved, peak = allocation(j, current)
     resources = field("gpu", joined([l["gpu_index"] for l in current] or j.get("gpus", [])))
@@ -230,6 +240,8 @@ def waited(items):
 
 
 def text(op, out):
+    if "message" in out:
+        return out["message"]
     if op == "status":
         return status(out["hosts"])
     if op == "wait" and (out.get("timed_out") or out.get("events") == []):
@@ -238,8 +250,6 @@ def text(op, out):
         if out.get("already_shown"):
             return "no unread events" + ("\n(already shown)\n" + events_text(out["events"]) if out["events"] else "")
         return events_text(out["events"])
-    if "message" in out:
-        return out["message"]
     if op == "ps":
         return jobs_table(out)
     if op in ("submit", "reserve") or op == "run" and "jobs" in out:

@@ -252,7 +252,7 @@ class StopTests(unittest.TestCase):
     def test_waiter_nudge_names_the_host_specific_way(self):
         # 照抄就能用的调用：工具超时要长过 gtb wait 自己的 25 min
         for host, needles in (("claude", ["run_in_background", '"timeout": 3600000', "tools.Bash(", "gtb events"]),
-                              ("codex", ["后台终端会话", '"cmd": "gtb wait --notify codex"']),
+                              ("codex", ["当前回合", '"cmd": "gtb wait"', "write_stdin"]),
                               ("agy", ["后台 run_command", '"CommandLine": "gtb wait"'])):
             with self.subTest(host=host):
                 reason = self.stop(FakeApi(active=True), host)

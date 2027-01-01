@@ -61,6 +61,8 @@
 ## 3. Codex
 
 ### 3.1 唤醒
+
+从 GTB 0.2.26 开始，桌面端和终端默认在当前回合等待。桌面端运行中的回合可能已读完事件，而旧版发出的消息仍在输入区排队。因此桌面端即使沿用旧参数，也只向终端返回事件。下面保留早期 CLI 的实测记录。
 - `codex exec` 是单回合的：模型起的后台命令在回合结束、进程退出时就没了（高）。在同一回合里前台阻塞 75 s 等命令结束是可行的（高），更长的阻塞没有测过。
 - 交互式 TUI 里，后台终端会话结束后**不会**有通知，也不会开新回合（高）。输出会留在那个终端会话里，要等模型下一轮自己去读。
 - 用 shell 的 `cmd &` 后台运行，进程会在工具调用返回时被杀掉。必须让命令作为 exec 会话留在后台（不加 `&`），这样回合结束后它还活着（高）。
@@ -133,7 +135,7 @@
 |---|---|---|---|
 | hook 配置 | `hooks/hooks.json`，命令 `"${CLAUDE_PLUGIN_ROOT}/bin/gtb" hook --host claude <Event>` | `.codex-plugin/plugin.json` 内联，命令 `"${PLUGIN_ROOT}/bin/gtb" hook --host codex <Event>`（`${PLUGIN_ROOT}` 会被替换成缓存目录，不依赖 hook 进程的 PATH） | 根目录 `hooks.json`，命令 `sh ./bin/gtb hook --host agy <Event>`（不依赖可执行位） |
 | 注册的事件 | SessionStart、UserPromptSubmit、PreToolUse(Bash)、Stop（同步）+ StopWaiter（async + asyncRewake，timeout 86400） | SessionStart、UserPromptSubmit、PreToolUse(Bash)、Stop | SessionStart、PreInvocation、Stop。**不注册 PreToolUse**：它只能给权限决定，没有注入通道，“不要绕过 gtb”放在 `rules/AGENTS.md` |
-| 主唤醒通道 | 后台 Bash 跑 `gtb wait`，工具 `timeout: 3600000`（gtb 默认 25 min 超时，124 就重启） | TUI：后台终端会话跑 `gtb wait --notify codex`，**不设默认超时**（Codex 不会因后台命令退出被唤醒，超时退出等于 waiter 悄悄消失）；exec：前台跑 `gtb wait` | 后台 run_command 跑 `gtb wait`（默认 25 min 超时） |
+| 主唤醒通道 | 后台 Bash 跑 `gtb wait`，工具 `timeout: 3600000`（gtb 默认 25 min 超时，124 就重启） | 当前回合运行 `gtb wait`，保留同一个终端进程，随后用 `gtb events` 读取事件 | 后台 run_command 跑 `gtb wait`（默认 25 min 超时） |
 | 安装副本 | `~/.claude/plugins/cache/<mkt>/gpu-turbo/<version>/`（目录型 marketplace 也复制） | `$CODEX_HOME/plugins/cache/gpu-turbo/gpu-turbo/<version>/` | `~/.gemini/config/plugins/gpu-turbo` |
 | 模型 shell 里的 gtb | 插件 `bin/`（已在 PATH 上） | `gtb install` 写的 `~/.local/bin/gtb` | `gtb install` 写的 `~/.local/bin/gtb` |
 
